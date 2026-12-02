@@ -1,11 +1,11 @@
 {
     "name": "or3-provider-s3",
-    "version": "0.0.15",
+    "version": "0.0.16",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/Saluana/or3-provider-s3.git"
     },
-    "description": "S3-compatible storage provider for OR3 Chat \u2014 server-signed presigned URLs via StorageGatewayAdapter.",
+    "description": "S3-compatible storage provider for OR3 Chat — server-signed presigned URLs via StorageGatewayAdapter.",
     "license": "MIT",
     "type": "module",
     "engines": {
@@ -55,10 +55,10 @@
         "@types/node": "^24.10.1",
         "eslint": "^9.39.1",
         "h3": "^1.15.11",
+        "or3-provider-sqlite": "0.0.27",
         "pathe": "^2.0.3",
         "typescript": "^5.9.3",
         "typescript-eslint": "^8.46.2",
-        "vitest": "^4.1.12",
-        "or3-provider-sqlite": "0.0.27"
+        "vitest": "^4.1.12"
     }
 }
