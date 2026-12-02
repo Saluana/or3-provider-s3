@@ -273,6 +273,9 @@ or failed builds fall back to installed packages with a warning.
 `OR3_LOCAL_PROVIDERS=false` disables local selection. Production builds use the
 installed package, so local development does not publish these changes.
 
+Manual runs of **Publish npm package** qualify the selected revision. To
+publish the qualified tarball, push a `v<version>` tag matching `package.json`.
+
 ## Retained quota and browser cache proofs
 
 With the updated SQLite or Convex sync backend, this adapter delegates
