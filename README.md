@@ -78,6 +78,14 @@ Notes:
 
 ## How It Works
 
+Server-side S3 calls use a 2-second connection timeout and a 5-second response
+timeout that throws on expiry. The SDK uses standard retry mode with at most
+three attempts per operation. A stalled HEAD or commit-marker write is retried
+individually, without re-uploading the file. A marker write that succeeded but
+lost its response is verified through the existing conditional-write replay
+path. These settings do not change direct browser upload/download timeouts or
+eliminate latency at the storage host.
+
 The provider implements the storage gateway contract. The host app's presign, commit, and delete routes call into it; file bytes always move directly between the browser and S3.
 
 ```
@@ -184,12 +192,15 @@ sync provider's canonical metadata; selecting S3 changes where bytes live.
 
 ## Backup
 
-S3 is the durable backup. The bucket holds every committed blob plus its `.meta.json` marker; the content-addressed key (`sha256:<hash>`) lets you verify object integrity. Protect the bucket with:
+The bucket holds committed file bytes and their `.meta.json` markers, but a bucket alone is not a complete application backup. Recovery also needs the corresponding database snapshot and application configuration, plus the vault backup and vault key when a vault is used. A database-only backup does not include S3 objects. The current managed S3 backup and restore path is not yet qualified; do not treat a successful database backup or bucket listing as proof that the application can be recovered.
+
+Protect bucket contents independently with:
 
 - versioning or bucket-level backup/export on the S3 host, and
 - lifecycle rules only if you first confirm they cannot remove objects GC still needs.
 
 Do not delete `.meta.json` markers independently of their blobs.
+The content-addressed key (`sha256:<hash>`) supports integrity checks, but successful recovery must be demonstrated against the actual backup and target storage. Bucket versioning or export is useful only when its retention, permissions and restore procedure have been verified.
 
 ## Development
 

@@ -209,6 +209,15 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             region: this.cfg.region,
             endpoint: this.cfg.endpoint,
             forcePathStyle: this.cfg.forcePathStyle,
+            // Bound individual calls so a stalled commit can retry inside the
+            // host's 60-second deadline without re-uploading the blob.
+            maxAttempts: 3,
+            retryMode: 'standard',
+            requestHandler: {
+                connectionTimeout: 2_000,
+                requestTimeout: 5_000,
+                throwOnRequestTimeout: true,
+            },
             // The caller supplies the checksum. Do not invent CRC32 for the
             // presigner's absent Body when a legacy upload uses Content-MD5.
             requestChecksumCalculation: 'WHEN_REQUIRED',
