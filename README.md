@@ -333,3 +333,7 @@ existing configured buckets and objects are not selected for deletion. Keep
 `OR3_GENERATION_TEST_ENV` private. Passing this protocol/accounting lane does not
 activate runtime cleanup: exact installed backup/restore/restart qualification is
 still required, and mutable legacy objects remain excluded.
+
+## Workspace signup templates
+
+Published workspace template images are kept in a separate private `template-media` namespace. The OR3 host checks publication status before serving an image.

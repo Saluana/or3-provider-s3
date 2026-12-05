@@ -3,6 +3,7 @@ import { createError } from 'h3';
 import {
     S3Client,
     PutObjectCommand,
+    DeleteObjectCommand,
     GetObjectCommand,
     HeadObjectCommand,
     type S3ClientConfig,
@@ -175,6 +176,11 @@ export interface S3AdapterConfig {
     requireChecksum: boolean;
 }
 
+function templateMediaKey(prefix: string, id: string) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid template media ID');
+    return prefix + 'template-media/' + id;
+}
+
 export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
     id = 's3';
 
@@ -203,6 +209,26 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         this.getSyncGatewayFn = deps?.getSyncGateway ?? (() => getActiveSyncGatewayAdapter() ?? undefined);
         this.randomIdFn = deps?.randomId ?? randomUUID;
     }
+
+    readonly templateMedia = {
+        put: async (bytes: Uint8Array, mimeType: string) => {
+            const id = randomUUID();
+            await this.clientInstance.send(new PutObjectCommand({
+                Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id), Body: bytes, ContentType: mimeType,
+            }));
+            return id;
+        },
+        read: async (id: string) => {
+            const object = await this.clientInstance.send(new GetObjectCommand({
+                Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id),
+            }));
+            if (!object.Body) throw new Error('Template image missing');
+            return object.Body.transformToByteArray();
+        },
+        remove: async (id: string) => {
+            await this.clientInstance.send(new DeleteObjectCommand({ Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id) }));
+        },
+    };
 
     private buildClientConfig(): S3ClientConfig {
         return {

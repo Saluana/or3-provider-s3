@@ -126,6 +126,12 @@ describeMinioIntegration('minio integration (opt-in)', () => {
 
         // The provider validates the hash, size and MIME, not the file format.
         const bytes = hashForm === 'large' ? new Uint8Array(128 * 1024 * 1024).fill(17) : new TextEncoder().encode(content);
+        if (kind === 'image') {
+            const id = await adapter.templateMedia.put(bytes, mimeType);
+            try { expect(await adapter.templateMedia.read(id)).toEqual(bytes); }
+            finally { await adapter.templateMedia.remove(id); }
+            await expect(adapter.templateMedia.read(id)).rejects.toThrow();
+        }
         const canonicalHash = hashForm === 'md5'
             ? `md5:${createHash('md5').update(bytes).digest('hex')}` : sha256HashOf(bytes);
         const hash = hashForm === 'uppercase' ? canonicalHash.toUpperCase()
