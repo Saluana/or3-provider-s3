@@ -337,3 +337,13 @@ still required, and mutable legacy objects remain excluded.
 ## Workspace signup templates
 
 Published workspace template images are kept in a separate private `template-media` namespace. The OR3 host checks publication status before serving an image.
+
+## Chat attachments
+
+On compatible OR3 Chat hosts the standard S3 adapter supports server-side
+`readChatAttachment` for committed SHA-256 images and PDFs. Each read derives
+the workspace key, checks its commit marker and issues a conditional GET using
+the current ETag and object version when available. The host checks membership,
+canonical metadata, length and digest before model dispatch. S3 still serves
+the original to the host. The separate generation gateway remains disabled.
+Older installed adapters without this method continue to use inline requests.
