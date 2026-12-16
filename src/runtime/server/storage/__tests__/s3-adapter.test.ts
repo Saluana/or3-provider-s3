@@ -13,6 +13,10 @@ const HASH = `sha256:${'a'.repeat(64)}`;
 const CHECKSUM = Buffer.from('a'.repeat(64), 'hex').toString('base64');
 const INTENT_ID = 'intent-1';
 
+const requireCan = vi.hoisted(() => vi.fn());
+vi.mock('~~/server/auth/session', () => ({ resolveSessionContext: async () => ({ authenticated: true, user: { id: 'alice' } }) }));
+vi.mock('~~/server/auth/can', () => ({ requireCan }));
+
 const signedUrlMock = vi.hoisted(() => vi.fn(async () => 'https://signed.example'));
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
     getSignedUrl: signedUrlMock,
@@ -75,6 +79,25 @@ function makeAdapter(
 describe('S3StorageGatewayAdapter', () => {
     beforeEach(() => {
         signedUrlMock.mockClear();
+    });
+
+    it('binds a chat read to the committed workspace key and current object version', async () => {
+        const { adapter, send } = makeAdapter();
+        const input = { workspaceId: 'ws1', hash: HASH, storageId: `ws1/${HASH}` };
+        requireCan.mockImplementationOnce(() => { throw Object.assign(new Error('Forbidden'), { statusCode: 403 }); });
+        await expect(adapter.readChatAttachment({} as H3Event, input)).rejects.toMatchObject({ statusCode: 403 });
+        expect(requireCan).toHaveBeenCalledWith(expect.anything(), 'workspace.read', { kind: 'workspace', id: 'ws1' });
+        await expect(adapter.readChatAttachment({} as H3Event, { ...input, storageId: 'foreign' })).rejects.toMatchObject({ statusCode: 404 });
+        expect(send).not.toHaveBeenCalled();
+        send.mockRejectedValueOnce({ name: 'NotFound' });
+        await expect(adapter.readChatAttachment({} as H3Event, input)).rejects.toMatchObject({ statusCode: 404 });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0]![0]).toMatchObject({ input: { Key: input.storageId + '.meta.json' } });
+        send.mockResolvedValueOnce({}).mockResolvedValueOnce({ ETag: '"current"', VersionId: 'v1' })
+            .mockResolvedValueOnce({ Body: { transformToWebStream: () => new Response('abc').body } } as Partial<HeadObjectCommandOutput>);
+        expect(await (await adapter.readChatAttachment({} as H3Event, input)).text()).toBe('abc');
+        expect(send.mock.calls.at(-1)![0]).toMatchObject({ input: { Key: input.storageId, VersionId: 'v1', IfMatch: '"current"' } });
+        expect(signedUrlMock).not.toHaveBeenCalled();
     });
 
     it('presigns upload with PUT and content-type header', async () => {

@@ -376,6 +376,33 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         };
     }
 
+    /** The host checks membership, canonical metadata and the streamed digest. */
+    async readChatAttachment(event: H3Event, input: { workspaceId: string; hash: string; storageId: string }): Promise<Response> {
+        const { resolveSessionContext } = await import('~~/server/auth/session');
+        const { requireCan } = await import('~~/server/auth/can');
+        const session = await resolveSessionContext(event);
+        if (!session.authenticated || !session.user?.id) throw createError({ statusCode: 401, statusMessage: 'Unauthorized' });
+        requireCan(session, 'workspace.read', { kind: 'workspace', id: input.workspaceId });
+        const key = buildS3ObjectKey({ ...input, keyPrefix: this.cfg.keyPrefix });
+        if (!/^sha256:[a-f0-9]{64}$/.test(input.hash) || input.storageId !== key) {
+            throw createError({ statusCode: 404, statusMessage: 'File not found' });
+        }
+        const Bucket = this.cfg.bucket;
+        try {
+            // Never read staging keys or objects without their commit marker.
+            await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: buildS3MarkerKey(key) }));
+            const head = await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: key }));
+            if (!head.ETag) throw new Error('Missing object identity');
+            const object = await this.clientInstance.send(new GetObjectCommand({
+                Bucket, Key: key, IfMatch: head.ETag, VersionId: head.VersionId,
+            }), { abortSignal: AbortSignal.timeout(30_000) });
+            if (!object.Body) throw new Error('Missing object body');
+            return new Response(object.Body.transformToWebStream());
+        } catch (error) {
+            throw createError({ statusCode: isNotFoundError(error) ? 404 : 502, statusMessage: 'S3 attachment unavailable' });
+        }
+    }
+
     async presignDownload(event: H3Event, input: PresignDownloadRequest): Promise<PresignDownloadResponse> {
         void event;
         const hash = requireS3Hash(input.hash);
