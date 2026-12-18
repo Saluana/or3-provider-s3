@@ -195,7 +195,7 @@ export class S3GenerationStore {
         this.enabled(); const spec = this.spec(input); await this.supported();
         const ready = await this.ready(spec);
         const current = await this.head(ready.storageId);
-        if (!current) throw new Error('Generation bytes are missing');
+        if (!current) throw Object.assign(new Error('Generation bytes are missing'), { code: 'ERR_GENERATION_BYTES_MISSING' });
         this.matchesHead(spec, current, 'payload');
         let publication = await this.readJson<S3GenerationPublication>(ready.storageId + '.published.json');
         let verifiedVersion: string | undefined;

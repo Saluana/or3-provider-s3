@@ -314,6 +314,10 @@ conditional uploads, permanent retirement tombstones and claim-bound exact-versi
 removal are qualified in a fresh disposable bucket. No existing bucket settings,
 provider registration, migration or production deletion is activated.
 
+When publication verification finds an allocated generation with no payload,
+it reports `ERR_GENERATION_BYTES_MISSING`. The host can recover the upload
+without treating transient S3 failures as missing content.
+
 See [qualification and failure cases](docs/generation-qualification.md) and the
 host's `public/_documentation/cloud/provider-s3.md` for activation prerequisites
 and offline legacy backup preparation. The matching SQLite coordinator (0.0.27 or newer)
