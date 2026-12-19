@@ -5,8 +5,13 @@ import type { SyncGatewayAdapter } from '~~/server/sync/gateway/types';
 import { assertValidWorkspaceId, buildS3ObjectKey, requireS3Hash } from './s3-keys';
 
 const PAGE_SIZE = 250;
+/** S3's maximum ListObjectsV2 page; fewer round trips for the same bound. */
+const S3_LIST_PAGE_SIZE = 1000;
 const MAX_PAGES = 100;
 const MAX_OBJECTS = 10_000;
+/** Bounds each listing page even on an injected client without timeouts:
+ * the SDK parses the XML body inside `send()`, beyond any caller watchdog. */
+const LIST_PAGE_DEADLINE_MS = 20_000;
 type Category = { files: number; apparentBytes: number | null };
 type Observation = { bytes: number | null; complete: boolean; hashes: Map<string, boolean> };
 
@@ -76,9 +81,10 @@ export async function observeS3StorageUsage(
         } catch { warnings.add(`canonical_${kind}_unavailable_or_malformed`); }
         return result;
     }
-    const active = await canonical('live_metadata');
-    const retained = await canonical('retained_metadata');
-    const reserved = await canonical('active_reservations');
+    // Independent read-only queries; each records its own warnings.
+    const [active, retained, reserved] = await Promise.all([
+        canonical('live_metadata'), canonical('retained_metadata'), canonical('active_reservations'),
+    ]);
     const categories = {
         activeBlobs: { files: 0, apparentBytes: 0 } as Category,
         retainedDeletedBlobs: { files: 0, apparentBytes: 0 } as Category,
@@ -95,10 +101,11 @@ export async function observeS3StorageUsage(
         for (let page = 0; page < MAX_PAGES; page++) {
             const remaining = limit - objectStore.scannedObjects;
             if (!remaining) { warnings.add('object_entry_limit'); break; }
+            const pageSize = Math.min(S3_LIST_PAGE_SIZE, remaining);
             const result = await client.send(new ListObjectsV2Command({ Bucket: config.bucket, Prefix: prefix,
-                MaxKeys: Math.min(PAGE_SIZE, remaining), ContinuationToken: cursor }));
+                MaxKeys: pageSize, ContinuationToken: cursor }), { abortSignal: AbortSignal.timeout(LIST_PAGE_DEADLINE_MS) });
             objectStore.objectBytes ??= 0;
-            if ((result.Contents?.length ?? 0) > Math.min(PAGE_SIZE, remaining)) throw new Error('Oversized page');
+            if ((result.Contents?.length ?? 0) > pageSize) throw new Error('Oversized page');
             for (const object of result.Contents ?? []) {
                 if (!object.Key?.startsWith(prefix) || keys.has(object.Key) || !Number.isSafeInteger(object.Size) || object.Size! < 0) throw new Error('Invalid object');
                 keys.add(object.Key);

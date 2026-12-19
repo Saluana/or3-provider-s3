@@ -354,7 +354,8 @@ describe('S3StorageGatewayAdapter', () => {
         });
 
         expect(send).toHaveBeenCalledWith(expect.any(HeadObjectCommand));
-        expect(send).toHaveBeenCalledWith(expect.any(PutObjectCommand));
+        // The marker write is bounded across all SDK attempts.
+        expect(send).toHaveBeenCalledWith(expect.any(PutObjectCommand), { abortSignal: expect.any(AbortSignal) });
     });
 
     it('commit rejects uploads missing content length without deleting the stored blob', async () => {

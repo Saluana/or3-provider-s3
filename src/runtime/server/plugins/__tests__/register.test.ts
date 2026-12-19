@@ -4,8 +4,11 @@ const registerProviderAdminAdapterMock = vi.hoisted(() => vi.fn());
 
 const registerStorageGatewayAdapterMock = vi.hoisted(() => vi.fn());
 
+const closeHooks = vi.hoisted(() => [] as Array<() => void>);
 vi.mock('nitropack/runtime/plugin', () => ({
-    defineNitroPlugin: (plugin: () => unknown) => plugin(),
+    defineNitroPlugin: (plugin: (app: unknown) => unknown) => plugin({
+        hooks: { hook: (name: string, fn: () => void) => { if (name === 'close') closeHooks.push(fn); } },
+    }),
 }));
 
 vi.mock('~~/server/storage/gateway/registry', () => ({
@@ -44,6 +47,17 @@ describe('s3 register plugin', () => {
             order: 100,
             create: expect.any(Function),
         });
+    });
+
+    it('releases pooled S3 clients when Nitro closes', async () => {
+        closeHooks.length = 0;
+        await import('../register');
+        const { getPooledS3Client, pooledS3ClientCount } = await import('../../storage/s3-client');
+        getPooledS3Client({ region: 'us-east-1', forcePathStyle: false, accessKeyId: 'ak', secretAccessKey: 'sk' });
+        expect(pooledS3ClientCount()).toBe(1);
+        expect(closeHooks).toHaveLength(1);
+        closeHooks[0]!();
+        expect(pooledS3ClientCount()).toBe(0);
     });
 
     it('registers admin diagnostics without exposing credentials and reports disabled GC', async () => {

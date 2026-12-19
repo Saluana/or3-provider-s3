@@ -99,6 +99,53 @@ describe('s3-config', () => {
     });
 
     it.each([
+        ['parent traversal', 'or3/../other'],
+        ['leading traversal', '../or3'],
+        ['current-directory segment', 'or3/./storage'],
+        ['backslash', 'or3\\storage'],
+        ['query delimiter', 'or3?x=1'],
+        ['fragment delimiter', 'or3#frag'],
+        ['control character', 'or3/\u0007bell'],
+        ['embedded newline', 'or3/\nstorage'],
+        ['trailing CRLF', 'prefix\r\n'],
+        ['trailing newline after padding', ' or3/storage \n'],
+        ['lone newline', '\n'],
+        ['empty internal segment', 'a//b'],
+        ['empty segment after normalization', '/or3//storage/'],
+        ['overlong prefix', 'p'.repeat(512)],
+    ])('rejects a key prefix with %s', (_label, prefix) => {
+        process.env.OR3_STORAGE_S3_REGION = 'us-east-1';
+        process.env.OR3_STORAGE_S3_BUCKET = 'bucket';
+        process.env.OR3_STORAGE_S3_ACCESS_KEY_ID = 'ak';
+        process.env.OR3_STORAGE_S3_SECRET_ACCESS_KEY = 'sk';
+        process.env.OR3_STORAGE_S3_KEY_PREFIX = prefix;
+
+        const diagnostics = validateS3StorageConfig(makeRuntimeConfig());
+        expect(diagnostics.isValid).toBe(false);
+        expect(diagnostics.errors.some(error => error.startsWith('OR3_STORAGE_S3_KEY_PREFIX '))).toBe(true);
+        expect(diagnostics.config.keyPrefix).toBe('');
+    });
+
+    it.each([
+        ['/or3/storage/', 'or3/storage/'],
+        ['tenant..name/files', 'tenant..name/files/'],
+        [' or3/storage ', 'or3/storage/'],
+        ['or3/storage', 'or3/storage/'],
+        ['///', ''],
+        ['p'.repeat(511), `${'p'.repeat(511)}/`],
+    ])('accepts and normalizes key prefix %j', (prefix, expected) => {
+        process.env.OR3_STORAGE_S3_REGION = 'us-east-1';
+        process.env.OR3_STORAGE_S3_BUCKET = 'bucket';
+        process.env.OR3_STORAGE_S3_ACCESS_KEY_ID = 'ak';
+        process.env.OR3_STORAGE_S3_SECRET_ACCESS_KEY = 'sk';
+        process.env.OR3_STORAGE_S3_KEY_PREFIX = prefix;
+
+        const diagnostics = validateS3StorageConfig(makeRuntimeConfig());
+        expect(diagnostics.errors).toEqual([]);
+        expect(diagnostics.config.keyPrefix).toBe(expected);
+    });
+
+    it.each([
         'not-a-url',
         'ftp://storage.example',
         'file:///tmp/storage',

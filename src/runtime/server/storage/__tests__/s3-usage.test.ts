@@ -54,6 +54,8 @@ describe('S3 admin usage observations', () => {
             } },
         });
         expect(mocks.send.mock.calls[0]![0].input.Prefix).toBe(prefix);
+        // Each page is bounded even on an injected client without timeouts.
+        expect(mocks.send.mock.calls[0]![1]).toEqual({ abortSignal: expect.any(AbortSignal) });
         expect(mocks.query.mock.calls.every(([, input]) => input.scope.workspaceId === 'ws1')).toBe(true);
     });
 
@@ -80,6 +82,25 @@ describe('S3 admin usage observations', () => {
         expect(mocks.send.mock.calls.length).toBeLessThanOrEqual(2);
         if (mode === 'foreign') expect(result.objectStore.objectBytes).toBe(0);
         if (mode === 'denied') expect(result.objectStore.objectBytes).toBeNull();
+    });
+
+    it('runs canonical queries concurrently and lists S3 in 1000-key pages', async () => {
+        let inFlight = 0;
+        let peak = 0;
+        const original = mocks.query.getMockImplementation()!;
+        mocks.query.mockImplementation(async (event, input) => {
+            inFlight++;
+            peak = Math.max(peak, inFlight);
+            await new Promise(resolve => setTimeout(resolve, 10));
+            inFlight--;
+            return original(event, input);
+        });
+        const result = await observe();
+        expect(peak).toBe(3);
+        expect(result.canonical).toMatchObject({ activeMetadataBytes: 3, retainedDeletedMetadataBytes: 7, reservedUploadBytes: 11 });
+        expect(mocks.send.mock.calls[0]![0].input.MaxKeys).toBe(1000);
+        await observe({ limit: 40 });
+        expect(mocks.send.mock.calls.at(-1)![0].input.MaxKeys).toBe(40);
     });
 
     it('does not classify blobs when canonical pages repeat or overlap', async () => {

@@ -1,14 +1,15 @@
 /** Dormant transport: no registry, route or environment flag activates it.
  * The caller owns authentication and canonical reservation/publication. */
 import { createHash, randomUUID } from 'node:crypto';
-import { Readable } from 'node:stream';
 import { S3Client, GetBucketVersioningCommand, PutObjectCommand, GetObjectCommand,
     HeadObjectCommand, DeleteObjectCommand, type HeadObjectCommandOutput } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { ExternalStorageGenerationCoordinatorV1 } from '~~/server/storage/gateway/generation-lifecycle';
 import type { ExternalStorageGenerationUploadCoordinatorV1, ExternalStorageGenerationUploadClaimKey } from '~~/server/storage/gateway/generation-upload';
 import type { DownloadPolicy } from '~~/server/utils/storage/download-policy';
-import { assertValidWorkspaceId, requireS3Hash } from './s3-keys';
+import { assertValidWorkspaceId, isS3NotFoundError, requireS3Hash, sanitizeDownloadFilename } from './s3-keys';
+import { S3_BODY_REQUEST_TIMEOUT_MS } from './s3-client';
+import { consumeBoundedStream, discardBody, readBoundedBytes, S3StreamLimitError } from './s3-stream';
 
 export interface S3GenerationSpec {
     workspaceId: string;
@@ -27,10 +28,28 @@ interface Options {
     keyPrefix?: string;
     enabled?: boolean;
     cleanupEnabled?: boolean;
+    /** Longest wait for any response-body chunk. Defaults: 10 s for receipts,
+     * 15 s for payload verification. */
+    streamIdleTimeoutMs?: number;
+    /** Internal: first delay between receipt readbacks after a 409 conflict. */
+    conflictRetryDelayMs?: number;
 }
+type SendOptions = { abortSignal?: AbortSignal };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const absent = (error: unknown) => (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404;
-const exists = (error: unknown) => (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 412;
+/** Bounds every qualification call, even on a client without request timeouts. */
+const PROBE_TIMEOUT_MS = 15_000;
+const RECEIPT_MAX_BYTES = 4096;
+const RECEIPT_IDLE_TIMEOUT_MS = 10_000;
+const PAYLOAD_IDLE_TIMEOUT_MS = 15_000;
+const CONFLICT_READBACK_ATTEMPTS = 3;
+const status = (error: unknown) => (error as { $metadata?: { httpStatusCode?: number } } | null | undefined)?.$metadata?.httpStatusCode;
+const absent = (error: unknown) => isS3NotFoundError(error);
+const exists = (error: unknown) => status(error) === 412;
+/** `409 ConditionalRequestConflict`: a concurrent conditional write is in
+ * flight. The winner may not be readable yet. */
+const conflicted = (error: unknown) => status(error) === 409;
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const probe = (): SendOptions => ({ abortSignal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
 function canonicalHash(value: string): string {
     const hash = requireS3Hash(value);
     if (!hash.startsWith('sha256:')) throw new Error('Immutable generations require SHA-256');
@@ -94,59 +113,92 @@ export class S3GenerationStore {
             value.workspaceId !== spec.workspaceId || value.generationId !== spec.generationId || value.hash !== spec.hash ||
             value.sizeBytes !== spec.sizeBytes || value.mimeType !== spec.mimeType || !uuid.test(value.readyReceiptId)) throw new Error('Generation receipt mismatch');
     }
-    private async head(key: string, versionId?: string): Promise<HeadObjectCommandOutput | null> {
-        try { return await this.options.client.send(new HeadObjectCommand({ Bucket: this.options.bucket, Key: key, VersionId: versionId })); }
+    private async head(key: string, versionId?: string, options?: SendOptions): Promise<HeadObjectCommandOutput | null> {
+        try { return await this.options.client.send(new HeadObjectCommand({ Bucket: this.options.bucket, Key: key, VersionId: versionId }), options); }
         catch (error) { if (absent(error)) return null; throw error; }
     }
-    private async readJson<T>(key: string): Promise<T | null> {
+    private async readJson<T>(key: string, options?: SendOptions): Promise<T | null> {
         let response;
-        try { response = await this.options.client.send(new GetObjectCommand({ Bucket: this.options.bucket, Key: key })); }
+        try { response = await this.options.client.send(new GetObjectCommand({ Bucket: this.options.bucket, Key: key }), options); }
         catch (error) { if (absent(error)) return null; throw error; }
-        const body = response.Body as Readable | undefined;
+        const body = response.Body;
         if (!body) throw new Error('Missing generation receipt body');
+        if ((response.ContentLength ?? Infinity) > RECEIPT_MAX_BYTES) {
+            discardBody(body);
+            throw new Error('Oversized generation receipt');
+        }
+        let bytes: Buffer;
         try {
-            if ((response.ContentLength ?? Infinity) > 4096) throw new Error('Oversized generation receipt');
-            const chunks: Buffer[] = []; let size = 0;
-            for await (const chunk of body) {
-                const bytes = Buffer.from(chunk); size += bytes.length;
-                if (size > 4096) throw new Error('Oversized generation receipt');
-                chunks.push(bytes);
-            }
-            const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Malformed generation receipt');
-            return value as T;
-        } finally { body.destroy(); }
+            bytes = await readBoundedBytes(body, {
+                maxBytes: RECEIPT_MAX_BYTES,
+                idleTimeoutMs: this.options.streamIdleTimeoutMs ?? RECEIPT_IDLE_TIMEOUT_MS,
+                signal: options?.abortSignal,
+            });
+        } catch (error) {
+            if (error instanceof S3StreamLimitError) throw new Error('Oversized generation receipt');
+            throw error;
+        }
+        const value = JSON.parse(bytes.toString('utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Malformed generation receipt');
+        return value as T;
     }
-    private async putJson(key: string, body: object, conditional = true, metadata?: Record<string, string>) {
+    /** After a lost conditional-write race, read the winner. A 409 means the
+     * winner may still be in flight, so allow a short bounded wait. */
+    private async readReceipt<T>(key: string, afterConflict: boolean): Promise<T | null> {
+        let value = await this.readJson<T>(key);
+        const base = this.options.conflictRetryDelayMs ?? 100;
+        for (let attempt = 1; value === null && afterConflict && attempt < CONFLICT_READBACK_ATTEMPTS; attempt++) {
+            await delay(base * 2 ** (attempt - 1));
+            value = await this.readJson<T>(key);
+        }
+        return value;
+    }
+    private async putJson(key: string, body: object, conditional = true, metadata?: Record<string, string>, options?: SendOptions) {
         const bytes = Buffer.from(JSON.stringify(body));
         return this.options.client.send(new PutObjectCommand({ Bucket: this.options.bucket, Key: key, Body: bytes,
             ContentType: 'application/json', ContentLength: bytes.length, Metadata: metadata,
-            ChecksumSHA256: createHash('sha256').update(bytes).digest('base64'), ...(conditional ? { IfNoneMatch: '*' } : {}) }));
+            ChecksumSHA256: createHash('sha256').update(bytes).digest('base64'), ...(conditional ? { IfNoneMatch: '*' } : {}) }), options);
     }
     private async supported(): Promise<void> {
         this.enabled();
-        const versioning = await this.options.client.send(new GetBucketVersioningCommand({ Bucket: this.options.bucket }));
+        const versioning = await this.options.client.send(new GetBucketVersioningCommand({ Bucket: this.options.bucket }), probe());
         if (versioning.Status !== 'Enabled') throw new Error('S3 generations require preconfigured bucket versioning');
         // Verify conditional semantics instead of trusting a compatibility label.
         // Retain this tiny private probe; it is not a user object or cleanup authority.
         if (!this.qualification) {
-            this.qualification = (async () => {
-                const key = `${this.prefix}protocol-${randomUUID()}.json`;
-                immutableVersion(await this.putJson(key, { namespaceId: this.namespaceId }));
-                try { await this.putJson(key, { overwritten: true }); }
-                catch (error) { if (exists(error)) return; throw error; }
-                throw new Error('S3 conditional create is unsupported');
-            })();
+            const qualification = this.qualify();
+            this.qualification = qualification;
+            // A transient failure must not poison every later call.
+            qualification.catch(() => { if (this.qualification === qualification) this.qualification = undefined; });
         }
         await this.qualification;
+    }
+    private async qualify(): Promise<void> {
+        const key = `${this.prefix}protocol-${randomUUID()}.json`;
+        try { immutableVersion(await this.putJson(key, { namespaceId: this.namespaceId }, true, undefined, probe())); }
+        catch (error) {
+            if (!exists(error)) throw error;
+            // Only an SDK retry after a lost acknowledgement can find this
+            // fresh random key. Prove the stored object is ours and versioned.
+            const written = await this.readJson<{ namespaceId?: unknown }>(key, probe());
+            if (!written || written.namespaceId !== this.namespaceId) throw new Error('S3 conditional create probe is inconsistent');
+            const head = await this.head(key, undefined, probe());
+            if (!head) throw new Error('S3 conditional create probe is inconsistent');
+            immutableVersion(head);
+        }
+        // The overwrite must be rejected with exactly 412, never 409 or success.
+        try { await this.putJson(key, { overwritten: true }, true, undefined, probe()); }
+        catch (error) { if (exists(error)) return; throw error; }
+        throw new Error('S3 conditional create is unsupported');
     }
     async allocate(input: S3GenerationSpec): Promise<Ready> {
         this.enabled(); const spec = this.spec(input); await this.supported();
         const storageId = this.storageId(spec);
         const value: Ready = { ...spec, storageId, namespaceId: this.namespaceId, readyReceiptId: randomUUID() };
+        let conflict = false;
         try { immutableVersion(await this.putJson(storageId + '.ready.json', value)); }
-        catch (error) { if (!exists(error)) throw error; }
-        const ready = await this.readJson<Ready>(storageId + '.ready.json');
+        catch (error) { if (!exists(error) && !conflicted(error)) throw error; conflict = conflicted(error); }
+        const ready = await this.readReceipt<Ready>(storageId + '.ready.json', conflict);
         if (!ready) throw new Error('Generation readiness is missing');
         this.matchesReady(spec, ready);
         const head = await this.head(storageId);
@@ -177,19 +229,29 @@ export class S3GenerationStore {
     }
     private async verifyVersion(spec: S3GenerationSpec, versionId: string): Promise<void> {
         if (!versionId || versionId === 'null') throw new Error('Unversioned publication');
-        const response = await this.options.client.send(new GetObjectCommand({ Bucket: this.options.bucket, Key: this.storageId(spec), VersionId: versionId }));
-        const body = response.Body as Readable | undefined;
+        // Payload bytes: a slow first byte is not a failure (the client's 5 s
+        // metadata timeout would kill and retry the whole read).
+        const response = await this.options.client.send(new GetObjectCommand({ Bucket: this.options.bucket, Key: this.storageId(spec), VersionId: versionId }),
+            { requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
+        const body = response.Body;
         if (!body) throw new Error('Missing generation bytes');
+        if (response.VersionId !== versionId || response.ContentLength !== spec.sizeBytes) {
+            discardBody(body);
+            throw new Error('Generation version mismatch');
+        }
+        const hash = createHash('sha256');
+        let size: number;
         try {
-            if (response.VersionId !== versionId || response.ContentLength !== spec.sizeBytes) throw new Error('Generation version mismatch');
-            let size = 0; const hash = createHash('sha256');
-            for await (const chunk of body) {
-                const bytes = Buffer.from(chunk); size += bytes.length;
-                if (size > spec.sizeBytes) throw new Error('Generation exceeds reserved size');
-                hash.update(bytes);
-            }
-            if (size !== spec.sizeBytes || `sha256:${hash.digest('hex')}` !== spec.hash) throw new Error('Generation content verification failed');
-        } finally { body.destroy(); }
+            size = await consumeBoundedStream(body, {
+                maxBytes: spec.sizeBytes,
+                idleTimeoutMs: this.options.streamIdleTimeoutMs ?? PAYLOAD_IDLE_TIMEOUT_MS,
+                onChunk: (chunk) => { hash.update(chunk); },
+            });
+        } catch (error) {
+            if (error instanceof S3StreamLimitError) throw new Error('Generation exceeds reserved size');
+            throw error;
+        }
+        if (size !== spec.sizeBytes || `sha256:${hash.digest('hex')}` !== spec.hash) throw new Error('Generation content verification failed');
     }
     async verifyPublication(input: S3GenerationSpec): Promise<S3GenerationPublication> {
         this.enabled(); const spec = this.spec(input); await this.supported();
@@ -203,9 +265,10 @@ export class S3GenerationStore {
             const proposed: S3GenerationPublication = { ...ready, versionId: immutableVersion(current) };
             await this.verifyVersion(spec, proposed.versionId);
             verifiedVersion = proposed.versionId;
+            let conflict = false;
             try { immutableVersion(await this.putJson(ready.storageId + '.published.json', proposed)); }
-            catch (error) { if (!exists(error)) throw error; }
-            publication = await this.readJson<S3GenerationPublication>(ready.storageId + '.published.json');
+            catch (error) { if (!exists(error) && !conflicted(error)) throw error; conflict = conflicted(error); }
+            publication = await this.readReceipt<S3GenerationPublication>(ready.storageId + '.published.json', conflict);
         }
         if (!publication) throw new Error('Generation publication missing');
         this.matchesReady(spec, publication);
@@ -214,27 +277,42 @@ export class S3GenerationStore {
         return publication;
     }
     async presignDownload(input: S3GenerationSpec, seconds: number, policy?: DownloadPolicy): Promise<string> {
-        this.enabled(); const spec = this.spec(input); lifetime(seconds); await this.supported();
-        const publication = await this.readJson<S3GenerationPublication>(this.storageId(spec) + '.published.json');
+        this.enabled(); const spec = this.spec(input); lifetime(seconds);
+        // Read-only: a publication receipt exists only after a qualified write
+        // path, and the exact immutable version is re-proved below. Writers
+        // (allocate/presignUpload/verifyPublication/retire) still re-qualify.
+        const storageId = this.storageId(spec);
+        const [publicationResult, currentResult] = await Promise.allSettled([
+            this.readJson<S3GenerationPublication>(storageId + '.published.json'),
+            this.head(storageId),
+        ]);
+        if (publicationResult.status === 'rejected') throw publicationResult.reason;
+        const publication = publicationResult.value;
         if (!publication) throw new Error('Generation publication missing');
         this.matchesReady(spec, publication);
-        const current = await this.head(publication.storageId);
+        if (currentResult.status === 'rejected') throw currentResult.reason;
+        const current = currentResult.value;
         if (!current) throw new Error('Generation bytes missing');
         this.matchesHead(spec, current, 'payload');
-        const exact = await this.head(publication.storageId, publication.versionId);
-        if (!exact || immutableVersion(exact) !== publication.versionId) throw new Error('Generation version unavailable');
+        // The current HEAD already proves the published version when they match.
+        if (immutableVersion(current) !== publication.versionId) {
+            const exact = await this.head(publication.storageId, publication.versionId);
+            if (!exact || immutableVersion(exact) !== publication.versionId) throw new Error('Generation version unavailable');
+        }
         return getSignedUrl(this.options.client, new GetObjectCommand({ Bucket: this.options.bucket, Key: publication.storageId,
             VersionId: publication.versionId, ResponseContentType: policy?.mimeType ?? 'application/octet-stream',
-            ResponseContentDisposition: policy ? `${policy.disposition}; filename*=UTF-8''${encodeURIComponent(policy.filename)}` : 'attachment' }), { expiresIn: seconds });
+            ResponseContentDisposition: policy ? `${policy.disposition}; filename*=UTF-8''${encodeURIComponent(sanitizeDownloadFilename(policy.filename))}` : 'attachment' }), { expiresIn: seconds });
     }
     private async retire(spec: S3GenerationSpec, claimId: string, expectedVersion?: string): Promise<void> {
         await this.supported(); const ready = await this.ready(spec);
+        // After a 409 the winner's HEAD can become visible before its GET.
+        let sawConflict = false;
         for (let attempt = 0; attempt < 3; attempt++) {
             const current = await this.head(ready.storageId);
             let retired: Retired;
             if (current?.Metadata?.['or3-kind'] === 'retired') {
                 this.matchesHead(spec, current, 'retired');
-                const receipt = await this.readJson<Retired>(ready.storageId);
+                const receipt = await this.readReceipt<Retired>(ready.storageId, sawConflict);
                 if (!receipt) throw new Error('Retirement receipt missing');
                 retired = receipt;
             } else {
@@ -246,7 +324,16 @@ export class S3GenerationStore {
                 // credentials require absence, so this non-delete-marker object
                 // permanently prevents a delayed uploader recreating its payload.
                 try { immutableVersion(await this.putJson(ready.storageId, retired, current === null, this.metadata(spec, 'retired'))); }
-                catch (error) { if (exists(error)) continue; throw error; }
+                catch (error) {
+                    if (exists(error)) continue;
+                    // Let the in-flight winner become visible before re-reading.
+                    if (conflicted(error)) {
+                        sawConflict = true;
+                        await delay((this.options.conflictRetryDelayMs ?? 100) * 2 ** attempt);
+                        continue;
+                    }
+                    throw error;
+                }
             }
             this.matchesReady(spec, retired);
             if (retired.readyReceiptId !== ready.readyReceiptId || retired.claimId !== claimId ||
@@ -256,7 +343,7 @@ export class S3GenerationStore {
                 await this.options.client.send(new DeleteObjectCommand({ Bucket: this.options.bucket, Key: ready.storageId, VersionId: retired.removedVersionId }));
                 if (await this.head(ready.storageId, retired.removedVersionId)) throw new Error('Claimed version removal is unconfirmed');
             }
-            const durable = await this.readJson<Retired>(ready.storageId);
+            const durable = await this.readReceipt<Retired>(ready.storageId, sawConflict);
             if (!durable || durable.claimId !== claimId || durable.removedVersionId !== retired.removedVersionId) throw new Error('Permanent upload fence missing');
             this.matchesReady(spec, durable);
             return;

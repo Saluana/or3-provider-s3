@@ -45,6 +45,26 @@ function normalizePrefix(value: string | undefined): string {
     return noSlashes ? `${noSlashes}/` : '';
 }
 
+const MAX_KEY_PREFIX_BYTES = 512;
+
+/** Object keys are derived from this prefix and signed into URLs. Reject
+ * values that path-normalizing proxies, URL parsers or signers could rewrite.
+ * Control characters are checked before trimming: a stray CR/LF signals a
+ * malformed value, not padding. */
+function keyPrefixError(raw: string | undefined, normalized: string): string | undefined {
+    const value = raw ?? '';
+    const control = /[\u0000-\u001f\u007f]/.test(value);
+    if (!control && !value.trim()) return undefined;
+    // Drop the trailing separator; a value of only slashes has no segments.
+    const segments = normalized ? normalized.slice(0, -1).split('/') : [];
+    if (control || /[\\?#]/.test(value) ||
+        segments.some(segment => segment === '' || segment === '.' || segment === '..') ||
+        Buffer.byteLength(normalized, 'utf8') > MAX_KEY_PREFIX_BYTES) {
+        return `OR3_STORAGE_S3_KEY_PREFIX must be at most ${MAX_KEY_PREFIX_BYTES} bytes without control characters, backslashes, "?", "#", empty segments, or "." / ".." segments.`;
+    }
+    return undefined;
+}
+
 function parseUrlOrUndefined(value: string | undefined): string | undefined {
     const trimmed = (value ?? '').trim();
     if (!trimmed) return undefined;
@@ -100,7 +120,10 @@ export function validateS3StorageConfig(
     const sessionToken = (process.env.OR3_STORAGE_S3_SESSION_TOKEN ?? '').trim() || undefined;
 
     const forcePathStyle = parseBool(process.env.OR3_STORAGE_S3_FORCE_PATH_STYLE);
-    const keyPrefix = normalizePrefix(process.env.OR3_STORAGE_S3_KEY_PREFIX);
+    const rawKeyPrefix = process.env.OR3_STORAGE_S3_KEY_PREFIX;
+    const normalizedKeyPrefix = normalizePrefix(rawKeyPrefix);
+    const prefixError = keyPrefixError(rawKeyPrefix, normalizedKeyPrefix);
+    const keyPrefix = prefixError ? '' : normalizedKeyPrefix;
 
     const config: S3StorageConfig = {
         authEnabled,
@@ -137,6 +160,8 @@ export function validateS3StorageConfig(
             `OR3_STORAGE_S3_ENDPOINT must use HTTPS unless ${ALLOW_INSECURE_HTTP_ENV}=true is explicitly set.`
         );
     }
+
+    if (prefixError) errors.push(prefixError);
 
     if (!region) errors.push('Missing OR3_STORAGE_S3_REGION.');
     if (!bucket) errors.push('Missing OR3_STORAGE_S3_BUCKET.');

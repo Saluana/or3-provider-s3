@@ -6,7 +6,7 @@ import {
     DeleteObjectCommand,
     GetObjectCommand,
     HeadObjectCommand,
-    type S3ClientConfig,
+    type HeadObjectCommandOutput,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { useRuntimeConfig } from '#imports';
@@ -20,10 +20,20 @@ import type {
 } from '~~/server/storage/gateway/types';
 import type { SyncGatewayAdapter } from '~~/server/sync/gateway/types';
 import { getActiveSyncGatewayAdapter } from '~~/server/sync/gateway/registry';
-import { assertValidWorkspaceId, buildS3MarkerKey, buildS3ObjectKey, requireS3Hash, hashToBase64Checksum } from './s3-keys';
+import {
+    assertValidWorkspaceId,
+    buildS3MarkerKey,
+    buildS3ObjectKey,
+    requireS3Hash,
+    hashToBase64Checksum,
+    isS3NotFoundError,
+    sanitizeDownloadFilename,
+} from './s3-keys';
 import { validateS3StorageConfig } from './s3-config';
 import { createHash, randomUUID } from 'node:crypto';
 import { observeS3StorageUsage } from './s3-storage-usage';
+import { createHardenedS3Client, getPooledS3Client, hashPrefix, logS3Diagnostic, S3_BODY_REQUEST_TIMEOUT_MS } from './s3-client';
+import { consumeBoundedStream, discardBody, readBoundedBytes, S3StreamLimitError } from './s3-stream';
 
 type CommitInput = {
     workspace_id: string;
@@ -45,6 +55,11 @@ type GcInput = {
     retention_seconds: number;
     limit?: number;
 };
+
+type IntentSyncGateway = Pick<
+    SyncGatewayAdapter,
+    'capabilities' | 'queryCanonicalStorage' | 'reserveUploadIntent' | 'consumeUploadIntent' | 'cancelUploadIntent'
+>;
 
 function assertObject(value: unknown, message: string): Record<string, unknown> {
     if (!value || typeof value !== 'object') {
@@ -87,7 +102,7 @@ function parseCommitInput(input: unknown): CommitInput {
         hash: requireS3Hash(assertString(obj.hash, 'Invalid hash')),
         storage_id: assertString(obj.storage_id, 'Invalid storage_id'),
         storage_provider_id: assertString(obj.storage_provider_id, 'Invalid storage_provider_id'),
-        mime_type: assertString(obj.mime_type, 'Invalid mime_type'),
+        mime_type: assertUploadMimeType(obj.mime_type),
         size_bytes: assertInt(obj.size_bytes, 'Invalid size_bytes', { min: 0 }) as number,
         name: assertString(obj.name, 'Invalid name'),
         kind,
@@ -125,6 +140,17 @@ function normalizeMime(value: string): string {
     return value.split(';', 1)[0]?.trim().toLowerCase() || value.trim().toLowerCase();
 }
 
+const MAX_MIME_TYPE_LENGTH = 255;
+
+/** A signed Content-Type must be a single printable ASCII header value. */
+function assertUploadMimeType(value: unknown): string {
+    if (typeof value !== 'string' || !value.trim() || value.length > MAX_MIME_TYPE_LENGTH ||
+        /[^ -~]/.test(value)) {
+        throw createError({ statusCode: 400, statusMessage: 'Invalid mime_type' });
+    }
+    return value;
+}
+
 const SAFE_INLINE_MIME_TYPES = new Set([
     'image/png',
     'image/jpeg',
@@ -144,23 +170,47 @@ function resolveDownloadHeaders(input: PresignDownloadRequest): {
     const disposition = safeInline && input.disposition === 'inline'
         ? 'inline'
         : 'attachment';
-    const filename = (input.filename ?? 'download')
-        .normalize('NFKC')
-        .replace(/[\u0000-\u001f\u007f]/g, '_')
-        .replace(/[\\/]+/g, '_')
-        .trim()
-        .replace(/^\.+$/, '')
-        .slice(0, 180) || 'download';
+    const filename = sanitizeDownloadFilename(input.filename);
     return { mimeType, disposition, filename };
 }
 
 const MAX_UPLOAD_SIZE_BYTES = 1024 * 1024 * 1024;
+/** Whole-operation bound (all SDK attempts, and the marker body read) for
+ * marker writes and reads. The SDK parses their XML error bodies inside
+ * `send()`, so this also covers an injected client without timeouts. A
+ * hardened client's three 5-second attempts fit inside it. */
+const MARKER_DEADLINE_MS = 20_000;
+/** Longest gap between object-body chunks before the read is abandoned. */
+const BODY_IDLE_TIMEOUT_MS = 15_000;
+const MARKER_IDLE_TIMEOUT_MS = 5_000;
+const MARKER_MAX_BYTES = 16 * 1024;
+const CHAT_ATTACHMENT_DEADLINE_MS = 30_000;
+const TEMPLATE_MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 
-function isNotFoundError(error: unknown): boolean {
-    const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
-    if (e?.name === 'NotFound') return true;
-    if (e?.$metadata?.httpStatusCode === 404) return true;
-    return false;
+/** Upload time is part of a PUT's time to response headers. Assume at least
+ * 512 KiB/s, bounded to 15-60 seconds. */
+function templatePutTimeoutMs(sizeBytes: number): number {
+    return Math.min(60_000, S3_BODY_REQUEST_TIMEOUT_MS + Math.ceil(sizeBytes / (512 * 1024)) * 1_000);
+}
+
+function httpStatus(error: unknown): number | undefined {
+    const status = (error as { $metadata?: { httpStatusCode?: unknown } } | null | undefined)?.$metadata?.httpStatusCode;
+    return typeof status === 'number' ? status : undefined;
+}
+
+function isPreconditionFailed(error: unknown): boolean {
+    return httpStatus(error) === 412 || (error as { name?: unknown } | null | undefined)?.name === 'PreconditionFailed';
+}
+
+function markerMatchesCommit(marker: unknown, body: CommitInput, expectedMime: string): boolean {
+    if (!marker || typeof marker !== 'object' || Array.isArray(marker)) return false;
+    const value = marker as Record<string, unknown>;
+    return value.workspace_id === body.workspace_id &&
+        value.hash === body.hash &&
+        value.storage_id === body.storage_id &&
+        value.size_bytes === body.size_bytes &&
+        typeof value.mime_type === 'string' &&
+        normalizeMime(value.mime_type) === expectedMime;
 }
 
 export interface S3AdapterConfig {
@@ -185,74 +235,81 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
     id = 's3';
 
     private readonly clientInstance: Pick<S3Client, 'send'>;
+    /** Present only when this instance built its own client. Injected and
+     * pooled clients are never destroyed here. */
+    private readonly ownedClient?: S3Client;
     private readonly nowFn: () => number;
-    private readonly getSyncGatewayFn: () => Pick<
-        SyncGatewayAdapter,
-        'capabilities' | 'queryCanonicalStorage' | 'reserveUploadIntent' | 'consumeUploadIntent' | 'cancelUploadIntent'
-    > | undefined;
+    private readonly getSyncGatewayFn: () => IntentSyncGateway | undefined;
     private readonly randomIdFn: () => string;
+    private readonly streamIdleTimeoutMs?: number;
 
     constructor(
         private readonly cfg: S3AdapterConfig,
         deps?: {
             client?: Pick<S3Client, 'send'>;
             now?: () => number;
-            getSyncGateway?: () => Pick<
-                SyncGatewayAdapter,
-                'capabilities' | 'queryCanonicalStorage' | 'reserveUploadIntent' | 'consumeUploadIntent' | 'cancelUploadIntent'
-            > | undefined;
+            getSyncGateway?: () => IntentSyncGateway | undefined;
             randomId?: () => string;
+            /** Internal: overrides every body idle watchdog (tests). */
+            streamIdleTimeoutMs?: number;
         }
     ) {
-        this.clientInstance = deps?.client ?? new S3Client(this.buildClientConfig());
+        if (deps?.client) {
+            this.clientInstance = deps.client;
+        } else {
+            this.ownedClient = createHardenedS3Client(cfg);
+            this.clientInstance = this.ownedClient;
+        }
         this.nowFn = deps?.now ?? (() => Date.now());
         this.getSyncGatewayFn = deps?.getSyncGateway ?? (() => getActiveSyncGatewayAdapter() ?? undefined);
         this.randomIdFn = deps?.randomId ?? randomUUID;
+        this.streamIdleTimeoutMs = deps?.streamIdleTimeoutMs;
+    }
+
+    /** Releases sockets of a client this adapter created. A no-op for an
+     * injected or pooled client. */
+    destroy(): void {
+        this.ownedClient?.destroy();
     }
 
     readonly templateMedia = {
         put: async (bytes: Uint8Array, mimeType: string) => {
+            if (bytes.byteLength > TEMPLATE_MEDIA_MAX_BYTES) throw new Error('Template image exceeds size limit');
             const id = randomUUID();
             await this.clientInstance.send(new PutObjectCommand({
                 Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id), Body: bytes, ContentType: mimeType,
-            }));
+                ContentLength: bytes.byteLength,
+                ChecksumSHA256: createHash('sha256').update(bytes).digest('base64'),
+            }), { requestTimeout: templatePutTimeoutMs(bytes.byteLength) });
             return id;
         },
         read: async (id: string) => {
             const object = await this.clientInstance.send(new GetObjectCommand({
                 Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id),
-            }));
+            }), { requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
             if (!object.Body) throw new Error('Template image missing');
-            return object.Body.transformToByteArray();
+            if (typeof object.ContentLength === 'number' && object.ContentLength > TEMPLATE_MEDIA_MAX_BYTES) {
+                discardBody(object.Body);
+                throw new Error('Template image exceeds size limit');
+            }
+            let bytes: Buffer;
+            try {
+                bytes = await readBoundedBytes(object.Body, {
+                    maxBytes: TEMPLATE_MEDIA_MAX_BYTES, idleTimeoutMs: this.idle(BODY_IDLE_TIMEOUT_MS),
+                });
+            } catch (error) {
+                if (error instanceof S3StreamLimitError) throw new Error('Template image exceeds size limit');
+                throw error;
+            }
+            return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         },
         remove: async (id: string) => {
             await this.clientInstance.send(new DeleteObjectCommand({ Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id) }));
         },
     };
 
-    private buildClientConfig(): S3ClientConfig {
-        return {
-            region: this.cfg.region,
-            endpoint: this.cfg.endpoint,
-            forcePathStyle: this.cfg.forcePathStyle,
-            // Bound individual calls so a stalled commit can retry inside the
-            // host's 60-second deadline without re-uploading the blob.
-            maxAttempts: 3,
-            retryMode: 'standard',
-            requestHandler: {
-                connectionTimeout: 2_000,
-                requestTimeout: 5_000,
-                throwOnRequestTimeout: true,
-            },
-            // The caller supplies the checksum. Do not invent CRC32 for the
-            // presigner's absent Body when a legacy upload uses Content-MD5.
-            requestChecksumCalculation: 'WHEN_REQUIRED',
-            credentials: {
-                accessKeyId: this.cfg.accessKeyId,
-                secretAccessKey: this.cfg.secretAccessKey,
-                sessionToken: this.cfg.sessionToken,
-            },
-        };
+    private idle(defaultMs: number): number {
+        return this.streamIdleTimeoutMs ?? defaultMs;
     }
 
     private now(): number {
@@ -260,7 +317,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
     }
 
     get atomicUploadQuota() {
-        return getActiveSyncGatewayAdapter()?.capabilities?.atomicUploadQuota;
+        return this.getSyncGatewayFn()?.capabilities?.atomicUploadQuota;
     }
 
     async observeUsage(event: H3Event, workspaceId: string, payload?: Record<string, unknown>) {
@@ -268,26 +325,89 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
     }
 
     /** Legacy identities cannot be verified from ETag (multipart/encrypted
-     * objects differ). Hash a bounded stream before consuming any reservation. */
-    private async verifyLegacyObject(key: string, hash: string, size: number, etag?: string): Promise<boolean> {
+     * objects differ). Hash a bounded stream before consuming any reservation.
+     * The read is pinned to the HEAD's ETag; S3 errors propagate to `commit`. */
+    private async verifyLegacyObject(key: string, hash: string, size: number, etag: string): Promise<boolean> {
         if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_SIZE_BYTES) return false;
-        const object = await this.clientInstance.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key, IfMatch: etag }));
+        const object = await this.clientInstance.send(
+            new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key, IfMatch: etag }),
+            { requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS },
+        );
         if (!object.Body) return false;
-        const reader = object.Body.transformToWebStream().getReader();
+        if (typeof object.ContentLength === 'number' && object.ContentLength !== size) {
+            discardBody(object.Body);
+            return false;
+        }
         const digest = createHash('md5');
-        let bytes = 0;
+        let bytes: number;
         try {
-            for (;;) {
-                const chunk = await reader.read();
-                if (chunk.done) break;
-                bytes += chunk.value.byteLength;
-                if (bytes > size) return false;
-                digest.update(chunk.value);
+            bytes = await consumeBoundedStream(object.Body, {
+                maxBytes: size,
+                idleTimeoutMs: this.idle(BODY_IDLE_TIMEOUT_MS),
+                onChunk: (chunk) => { digest.update(chunk); },
+            });
+        } catch (error) {
+            if (error instanceof S3StreamLimitError) return false;
+            throw error;
+        }
+        return bytes === size && `md5:${digest.digest('hex')}` === hash;
+    }
+
+    /** Maps legacy verification failures to retryable, non-leaking HTTP errors. */
+    private async verifyLegacyCommit(key: string, body: CommitInput, etag: string | undefined): Promise<boolean> {
+        const context = { operation: 'commit', workspaceId: body.workspace_id, hash: hashPrefix(body.hash) };
+        if (!etag) {
+            // Never read unpinned bytes: the object could change mid-verification.
+            logS3Diagnostic('warn', 'legacy_verification_missing_etag', context);
+            throw createError({ statusCode: 502, statusMessage: 'S3 legacy verification failed' });
+        }
+        try {
+            return await this.verifyLegacyObject(key, body.hash, body.size_bytes, etag);
+        } catch (error) {
+            if (isS3NotFoundError(error)) {
+                throw createError({ statusCode: 404, statusMessage: 'Uploaded file not found' });
             }
-            return bytes === size && `md5:${digest.digest('hex')}` === hash;
-        } finally {
-            await reader.cancel().catch(() => {});
-            reader.releaseLock();
+            if (isPreconditionFailed(error)) {
+                // Replaced between HEAD and GET. A replayed commit re-HEADs the
+                // new object; the upload itself need not be repeated.
+                throw createError({ statusCode: 503, statusMessage: 'Uploaded object changed during verification' });
+            }
+            logS3Diagnostic('warn', 'legacy_verification_failed', context, error);
+            throw createError({ statusCode: 502, statusMessage: 'S3 legacy verification failed' });
+        }
+    }
+
+    /** Reads a commit marker. `null` means absent; `{ value: undefined }` means
+     * present but unusable (malformed or oversized). Transport errors throw. */
+    private async readCommitMarker(markerKey: string): Promise<{ value: unknown } | null> {
+        const signal = AbortSignal.timeout(MARKER_DEADLINE_MS);
+        let object;
+        try {
+            object = await this.clientInstance.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: markerKey }),
+                { abortSignal: signal });
+        } catch (error) {
+            if (isS3NotFoundError(error)) return null;
+            throw error;
+        }
+        if (!object.Body) return { value: undefined };
+        if (typeof object.ContentLength === 'number' && object.ContentLength > MARKER_MAX_BYTES) {
+            discardBody(object.Body);
+            return { value: undefined };
+        }
+        let bytes: Buffer;
+        try {
+            bytes = await readBoundedBytes(object.Body, {
+                maxBytes: MARKER_MAX_BYTES, idleTimeoutMs: this.idle(MARKER_IDLE_TIMEOUT_MS), signal,
+            });
+        } catch (error) {
+            if (error instanceof S3StreamLimitError) return { value: undefined };
+            throw error;
+        }
+        try {
+            return { value: JSON.parse(bytes.toString('utf8')) as unknown };
+        } catch {
+            // An invalid marker cannot prove a previous matching commit.
+            return { value: undefined };
         }
     }
 
@@ -299,6 +419,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         if (input.sizeBytes > MAX_UPLOAD_SIZE_BYTES) {
             throw createError({ statusCode: 413, statusMessage: `Upload exceeds ${MAX_UPLOAD_SIZE_BYTES} byte limit` });
         }
+        const mimeType = assertUploadMimeType(input.mimeType);
         const hash = requireS3Hash(input.hash);
         const legacy = hash.startsWith('md5:');
         const key = buildS3ObjectKey({
@@ -324,7 +445,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                 intentId,
                 workspaceId: input.workspaceId,
                 hash,
-                mimeType: normalizeMime(input.mimeType),
+                mimeType: normalizeMime(mimeType),
                 sizeBytes: input.sizeBytes,
                 expiresAt: Math.floor(expiresAt / 1000),
                 workspaceQuotaBytes: input.workspaceQuotaBytes,
@@ -334,7 +455,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         const command = new PutObjectCommand({
             Bucket: this.cfg.bucket,
             Key: key,
-            ContentType: input.mimeType,
+            ContentType: mimeType,
             ContentLength: input.sizeBytes,
             ...(legacy ? { ContentMD5: hashToBase64Checksum(hash) } : { ChecksumSHA256: hashToBase64Checksum(hash) }),
             Metadata: {
@@ -361,7 +482,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         }
 
         const headers: Record<string, string> = {
-            'Content-Type': input.mimeType,
+            'Content-Type': mimeType,
             'Content-Length': String(input.sizeBytes),
             [legacy ? 'Content-MD5' : 'x-amz-checksum-sha256']: hashToBase64Checksum(hash),
         };
@@ -393,13 +514,21 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: buildS3MarkerKey(key) }));
             const head = await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: key }));
             if (!head.ETag) throw new Error('Missing object identity');
+            // Body-bearing GET: a slow first byte is not a failure. The overall
+            // deadline still bounds the stream the host consumes.
             const object = await this.clientInstance.send(new GetObjectCommand({
                 Bucket, Key: key, IfMatch: head.ETag, VersionId: head.VersionId,
-            }), { abortSignal: AbortSignal.timeout(30_000) });
+            }), { abortSignal: AbortSignal.timeout(CHAT_ATTACHMENT_DEADLINE_MS), requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
             if (!object.Body) throw new Error('Missing object body');
             return new Response(object.Body.transformToWebStream());
         } catch (error) {
-            throw createError({ statusCode: isNotFoundError(error) ? 404 : 502, statusMessage: 'S3 attachment unavailable' });
+            const notFound = isS3NotFoundError(error);
+            if (!notFound) {
+                logS3Diagnostic('warn', 'chat_attachment_read_failed', {
+                    operation: 'readChatAttachment', workspaceId: input.workspaceId, hash: hashPrefix(input.hash),
+                }, error);
+            }
+            throw createError({ statusCode: notFound ? 404 : 502, statusMessage: 'S3 attachment unavailable' });
         }
     }
 
@@ -417,37 +546,55 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         }
 
         const key = derivedKey;
+        const context = { operation: 'presignDownload', workspaceId: input.workspaceId, hash: hashPrefix(hash) };
 
         // The marker is the provider's commit boundary. A raw object can be
         // left behind by an interrupted upload and must never be presigned.
-        let verifiedContent: PresignDownloadResponse['verifiedContent'];
-        try {
-            await this.clientInstance.send(new HeadObjectCommand({
+        // Both HEADs are metadata-only and independent, so they run in parallel;
+        // the marker result still takes precedence over the blob result.
+        const [markerResult, blobResult] = await Promise.allSettled([
+            this.clientInstance.send(new HeadObjectCommand({
                 Bucket: this.cfg.bucket,
                 Key: buildS3MarkerKey(key),
-            }));
-            const head = await this.clientInstance.send(new HeadObjectCommand({
+            })),
+            this.clientInstance.send(new HeadObjectCommand({
                 Bucket: this.cfg.bucket, Key: key,
                 ...(input.verifyContent ? { ChecksumMode: 'ENABLED' as const } : {}),
-            }));
-            // Presigning must remain metadata-only. Legacy MD5 downloads are
-            // verified by the receiving client instead of streaming the entire
-            // object through this server to issue a URL.
-            if (input.verifyContent && hash.startsWith('sha256:') &&
-                Number.isSafeInteger(head.ContentLength) && head.ContentLength! >= 0 &&
-                head.ChecksumSHA256 === hashToBase64Checksum(hash)) {
-                verifiedContent = { hash, sizeBytes: head.ContentLength! };
-            }
-        } catch (error) {
-            if (isNotFoundError(error)) {
+            })),
+        ]);
+        if (markerResult.status === 'rejected') {
+            if (isS3NotFoundError(markerResult.reason)) {
                 throw createError({ statusCode: 404, statusMessage: 'File not found' });
             }
+            logS3Diagnostic('error', 'download_marker_head_failed', context, markerResult.reason);
             throw createError({ statusCode: 502, statusMessage: 'S3 object verification failed' });
+        }
+        if (blobResult.status === 'rejected') {
+            if (isS3NotFoundError(blobResult.reason)) {
+                // A committed marker without its blob is an integrity anomaly.
+                logS3Diagnostic('error', 'committed_marker_without_blob', { ...context, severity: 'high' });
+                throw createError({ statusCode: 404, statusMessage: 'File not found' });
+            }
+            logS3Diagnostic('error', 'download_blob_head_failed', context, blobResult.reason);
+            throw createError({ statusCode: 502, statusMessage: 'S3 object verification failed' });
+        }
+        const head: HeadObjectCommandOutput = blobResult.value;
+
+        // Presigning must remain metadata-only. Legacy MD5 downloads are
+        // verified by the receiving client instead of streaming the entire
+        // object through this server to issue a URL.
+        let verifiedContent: PresignDownloadResponse['verifiedContent'];
+        if (input.verifyContent && hash.startsWith('sha256:') &&
+            Number.isSafeInteger(head.ContentLength) && head.ContentLength! >= 0 &&
+            head.ChecksumSHA256 === hashToBase64Checksum(hash)) {
+            verifiedContent = { hash, sizeBytes: head.ContentLength! };
         }
 
         const expiresIn = expiresInMsToSeconds(input.expiresInMs, this.cfg.urlTtlSeconds);
         const downloadHeaders = resolveDownloadHeaders(input);
 
+        // No VersionId pin: buckets that grant GetObject without
+        // GetObjectVersion must keep working.
         const command = new GetObjectCommand({
             Bucket: this.cfg.bucket,
             Key: key,
@@ -486,8 +633,9 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         if (!supportsIntents && (sync?.reserveUploadIntent || sync?.consumeUploadIntent)) {
             throw createError({ statusCode: 503, statusMessage: 'Upload intent consumption requires sync-provider support' });
         }
+        const context = { operation: 'commit', workspaceId: body.workspace_id, hash: hashPrefix(body.hash) };
 
-        let head;
+        let head: HeadObjectCommandOutput;
         try {
             head = await this.clientInstance.send(
                 new HeadObjectCommand({
@@ -497,9 +645,10 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                 })
             );
         } catch (error) {
-            if (isNotFoundError(error)) {
+            if (isS3NotFoundError(error)) {
                 throw createError({ statusCode: 404, statusMessage: 'Uploaded file not found' });
             }
+            logS3Diagnostic('warn', 'commit_head_failed', context, error);
             throw createError({ statusCode: 502, statusMessage: 'S3 HEAD failed' });
         }
 
@@ -520,11 +669,15 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         if (actualMime !== expectedMime) {
             throw createError({ statusCode: 400, statusMessage: 'Uploaded object content-type mismatch' });
         }
+        const markerKey = buildS3MarkerKey(derivedKey);
         const metadata = head.Metadata ?? {};
-        if (metadata['or3-workspace'] !== body.workspace_id ||
-            metadata['or3-hash'] !== body.hash ||
-            metadata['or3-intent'] !== body.intent_id) {
+        if (metadata['or3-workspace'] !== body.workspace_id || metadata['or3-hash'] !== body.hash) {
             throw createError({ statusCode: 400, statusMessage: 'Uploaded object does not match upload intent' });
+        }
+        if (metadata['or3-intent'] !== body.intent_id) {
+            // Another upload of identical bytes replaced this intent's metadata.
+            await this.commitConvergedDuplicate(event, body, head, expectedMime, markerKey, supportsIntents ? sync : undefined);
+            return;
         }
         const intentExpiresAt = Number(metadata['or3-intent-expires']);
         // A paired sync provider distinguishes expired active reservations
@@ -533,7 +686,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             throw createError({ statusCode: 410, statusMessage: 'Upload intent expired' });
         }
         const validChecksum = body.hash.startsWith('md5:')
-            ? await this.verifyLegacyObject(derivedKey, body.hash, expectedSize, head.ETag)
+            ? await this.verifyLegacyCommit(derivedKey, body, head.ETag)
             : head.ChecksumSHA256 === hashToBase64Checksum(body.hash);
         if (!validChecksum) {
             throw createError({ statusCode: 400, statusMessage: 'Uploaded object checksum mismatch' });
@@ -553,7 +706,6 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             });
         }
 
-        const markerKey = buildS3MarkerKey(derivedKey);
         const payload = JSON.stringify(
             {
                 workspace_id: body.workspace_id,
@@ -576,37 +728,74 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                     Key: markerKey,
                     Body: payload,
                     ContentType: 'application/json',
+                    ContentLength: Buffer.byteLength(payload),
+                    ChecksumSHA256: createHash('sha256').update(payload).digest('base64'),
                     IfNoneMatch: '*',
-                })
+                }),
+                { abortSignal: AbortSignal.timeout(MARKER_DEADLINE_MS) },
             );
         } catch (error) {
-            const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+            const status = httpStatus(error);
             if (status !== 409 && status !== 412) {
+                logS3Diagnostic('warn', 'commit_marker_write_failed', context, error);
                 throw createError({ statusCode: 502, statusMessage: 'S3 commit marker write failed' });
             }
-            let markerBody: string | undefined;
+            let existing: { value: unknown } | null;
             try {
-                const marker = await this.clientInstance.send(new GetObjectCommand({
-                    Bucket: this.cfg.bucket,
-                    Key: markerKey,
-                }));
-                markerBody = await marker.Body?.transformToString();
+                existing = await this.readCommitMarker(markerKey);
             } catch (readError) {
-                if (!isNotFoundError(readError)) {
-                    throw createError({ statusCode: 502, statusMessage: 'S3 commit marker verification failed' });
-                }
+                logS3Diagnostic('warn', 'commit_marker_verification_failed', context, readError);
+                throw createError({ statusCode: 502, statusMessage: 'S3 commit marker verification failed' });
             }
-            let marker: Record<string, unknown> | undefined;
-            try {
-                marker = JSON.parse(markerBody ?? '') as Record<string, unknown>;
-            } catch { /* An invalid marker cannot prove a previous matching commit. */ }
-            if (!marker || marker.workspace_id !== body.workspace_id ||
-                marker.hash !== body.hash || marker.storage_id !== body.storage_id ||
-                marker.size_bytes !== body.size_bytes || typeof marker.mime_type !== 'string' ||
-                normalizeMime(marker.mime_type) !== expectedMime) {
+            if (!existing) {
+                // The conditional write saw a marker (or an in-flight write) that
+                // is not readable yet. Retrying the commit is safe.
+                logS3Diagnostic('warn', 'commit_marker_conflict_without_marker', { ...context, conflictStatus: status });
+                throw createError({ statusCode: 503, statusMessage: 'S3 commit marker temporarily unavailable' });
+            }
+            if (!markerMatchesCommit(existing.value, body, expectedMime)) {
                 throw createError({ statusCode: 409, statusMessage: 'Committed object metadata does not match upload' });
             }
         }
+    }
+
+    /** Two intents uploaded identical SHA-256 bytes; the later PUT's metadata
+     * names the other intent. Accept only when the object-store checksum binds
+     * the bytes and a matching marker already proves a verified commit. This
+     * intent is still consumed so its reservation and expiry stay enforced. */
+    private async commitConvergedDuplicate(
+        event: H3Event,
+        body: CommitInput,
+        head: HeadObjectCommandOutput,
+        expectedMime: string,
+        markerKey: string,
+        sync: IntentSyncGateway | undefined,
+    ): Promise<void> {
+        const mismatch = () => createError({ statusCode: 400, statusMessage: 'Uploaded object does not match upload intent' });
+        if (!sync?.consumeUploadIntent || !body.hash.startsWith('sha256:') ||
+            head.ContentLength !== body.size_bytes || !head.ContentType ||
+            normalizeMime(head.ContentType) !== expectedMime ||
+            head.ChecksumSHA256 !== hashToBase64Checksum(body.hash)) {
+            throw mismatch();
+        }
+        let existing: { value: unknown } | null;
+        try {
+            existing = await this.readCommitMarker(markerKey);
+        } catch (error) {
+            logS3Diagnostic('warn', 'commit_marker_verification_failed', {
+                operation: 'commit', workspaceId: body.workspace_id, hash: hashPrefix(body.hash),
+            }, error);
+            throw createError({ statusCode: 502, statusMessage: 'S3 commit marker verification failed' });
+        }
+        if (!existing || !markerMatchesCommit(existing.value, body, expectedMime)) throw mismatch();
+        await sync.consumeUploadIntent(event, {
+            intentId: body.intent_id,
+            workspaceId: body.workspace_id,
+            hash: body.hash,
+            mimeType: expectedMime,
+            sizeBytes: body.size_bytes,
+            storageId: body.storage_id,
+        });
     }
 
     async deleteObject(_event: H3Event, input: DeleteObjectRequest): Promise<void> {
@@ -629,7 +818,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                 await this.clientInstance.send(new HeadObjectCommand({ Bucket: this.cfg.bucket, Key: key }));
                 return true;
             } catch (error) {
-                if (isNotFoundError(error)) return false;
+                if (isS3NotFoundError(error)) return false;
                 throw createError({ statusCode: 502, statusMessage: 'S3 object verification failed' });
             }
         }));
@@ -655,7 +844,7 @@ export function createS3StorageGatewayAdapter(): S3StorageGatewayAdapter {
     }
 
     const cfg = diagnostics.config;
-    return new S3StorageGatewayAdapter({
+    const adapterConfig: S3AdapterConfig = {
         endpoint: cfg.endpoint,
         region: cfg.region!,
         bucket: cfg.bucket!,
@@ -666,5 +855,8 @@ export function createS3StorageGatewayAdapter(): S3StorageGatewayAdapter {
         keyPrefix: cfg.keyPrefix,
         urlTtlSeconds: cfg.urlTtlSeconds,
         requireChecksum: cfg.requireChecksum,
-    });
+    };
+    // The registry and admin actions build adapters repeatedly. Share one
+    // keep-alive client per configuration instead of cold sockets per call.
+    return new S3StorageGatewayAdapter(adapterConfig, { client: getPooledS3Client(adapterConfig) });
 }

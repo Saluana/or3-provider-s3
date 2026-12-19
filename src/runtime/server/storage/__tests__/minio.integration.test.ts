@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type { H3Event } from 'h3';
 import {
     DeleteObjectsCommand,
+    GetObjectCommand,
+    HeadObjectCommand,
     PutObjectCommand,
     S3Client,
 } from '@aws-sdk/client-s3';
 import { S3StorageGatewayAdapter } from '../s3-storage-gateway-adapter';
+import { isS3NotFoundError } from '../s3-keys';
 import type { UploadIntentReservationRequest } from '~~/server/sync/gateway/types';
 
 /**
@@ -303,5 +308,171 @@ describeMinioIntegration('minio integration (opt-in)', () => {
             client.destroy();
         }
     // Includes a real 128 MiB transfer above the old provider-only ceiling.
+    }, 60_000);
+});
+
+/** Host qualification: object-store guarantees the adapter's commit model relies
+ * on. A host that fails these must not be used, whatever its compatibility label. */
+describeMinioIntegration('S3 host qualification (opt-in)', () => {
+    function environment() {
+        const config = {
+            endpoint: maybeEnv('OR3_STORAGE_S3_ENDPOINT'),
+            region: envOrThrow('OR3_STORAGE_S3_REGION'),
+            bucket: envOrThrow('OR3_STORAGE_S3_BUCKET'),
+            accessKeyId: envOrThrow('OR3_STORAGE_S3_ACCESS_KEY_ID'),
+            secretAccessKey: envOrThrow('OR3_STORAGE_S3_SECRET_ACCESS_KEY'),
+            sessionToken: maybeEnv('OR3_STORAGE_S3_SESSION_TOKEN'),
+            forcePathStyle: process.env.OR3_STORAGE_S3_FORCE_PATH_STYLE === 'true',
+            keyPrefix: (maybeEnv('OR3_STORAGE_S3_KEY_PREFIX') ?? '').replace(/\/?$/, '/').replace(/^\/$/, ''),
+            urlTtlSeconds: 60,
+            requireChecksum: true,
+        };
+        const client = new S3Client({
+            requestChecksumCalculation: 'WHEN_REQUIRED', region: config.region, endpoint: config.endpoint,
+            forcePathStyle: config.forcePathStyle,
+            credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, sessionToken: config.sessionToken },
+        });
+        const reservations = new Map<string, UploadIntentReservationRequest>();
+        // No injected client: these cases exercise the hardened, pooled-style transport.
+        const adapter = new S3StorageGatewayAdapter(config, {
+            getSyncGateway: () => ({
+                async reserveUploadIntent(_event, input) { reservations.set(input.intentId, { ...input }); },
+                async consumeUploadIntent(_event, input) {
+                    const reservation = reservations.get(input.intentId);
+                    if (!reservation || reservation.workspaceId !== input.workspaceId || reservation.hash !== input.hash ||
+                        reservation.sizeBytes !== input.sizeBytes || reservation.mimeType !== input.mimeType) {
+                        throw Object.assign(new Error('Upload intent mismatched'), { statusCode: 409 });
+                    }
+                },
+            }),
+        });
+        const workspaceId = `ws_s3_qual_${crypto.randomUUID().replaceAll('-', '')}`;
+        const keys = new Set<string>();
+        async function cleanup() {
+            try {
+                if (keys.size) {
+                    await client.send(new DeleteObjectsCommand({ Bucket: config.bucket, Delete: {
+                        Objects: [...keys].flatMap(key => [{ Key: key }, { Key: `${key}.meta.json` }]), Quiet: true,
+                    } }));
+                }
+            } finally {
+                adapter.destroy();
+                client.destroy();
+            }
+        }
+        return { config, client, adapter, workspaceId, keys, cleanup };
+    }
+
+    async function presign(env: ReturnType<typeof environment>, bytes: Uint8Array) {
+        const upload = await env.adapter.presignUpload({} as H3Event, {
+            workspaceId: env.workspaceId, hash: sha256HashOf(bytes), mimeType: 'application/octet-stream', sizeBytes: bytes.byteLength,
+        });
+        env.keys.add(upload.storageId!);
+        return upload;
+    }
+
+    function commitInput(env: ReturnType<typeof environment>, bytes: Uint8Array, intentId: string, storageId: string) {
+        return {
+            workspace_id: env.workspaceId, intent_id: intentId, hash: sha256HashOf(bytes), storage_id: storageId,
+            storage_provider_id: 's3', mime_type: 'application/octet-stream', size_bytes: bytes.byteLength, name: 'q', kind: 'file',
+        };
+    }
+
+    async function downloadHash(env: ReturnType<typeof environment>, bytes: Uint8Array) {
+        const download = await env.adapter.presignDownload({} as H3Event, {
+            workspaceId: env.workspaceId, hash: sha256HashOf(bytes), verifyContent: true,
+        });
+        const response = await fetch(download.url);
+        expect(response.ok).toBe(true);
+        return { download, hash: sha256HashOf(new Uint8Array(await response.arrayBuffer())) };
+    }
+
+    it('P0-Q1: rejects a corrupted body and never creates the object', async () => {
+        const env = environment();
+        try {
+            const bytes = randomBytes(64 * 1024);
+            const upload = await presign(env, bytes);
+            const corrupted = Buffer.from(bytes);
+            corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 0xff;
+            const rejected = await fetch(upload.url, { method: 'PUT', headers: upload.headers, body: corrupted });
+            expect(rejected.status).toBe(400);
+            const missing = await env.client.send(new HeadObjectCommand({ Bucket: env.config.bucket, Key: upload.storageId! }))
+                .then(() => undefined, (error: unknown) => error);
+            expect(isS3NotFoundError(missing)).toBe(true);
+            await expect(env.adapter.commit({} as H3Event, commitInput(env, bytes, upload.intentId!, upload.storageId!)))
+                .rejects.toMatchObject({ statusCode: 404 });
+        } finally { await env.cleanup(); }
+    }, 60_000);
+
+    it('P0-Q2: an interrupted overwrite PUT leaves committed bytes intact', async () => {
+        const env = environment();
+        try {
+            const bytes = randomBytes(2 * 1024 * 1024);
+            const first = await presign(env, bytes);
+            expect((await fetch(first.url, { method: 'PUT', headers: first.headers, body: bytes })).ok).toBe(true);
+            await env.adapter.commit({} as H3Event, commitInput(env, bytes, first.intentId!, first.storageId!));
+            const before = await env.client.send(new HeadObjectCommand({ Bucket: env.config.bucket, Key: first.storageId! }));
+
+            // A second signed upload of the same key is cut off half-way.
+            const second = await presign(env, bytes);
+            await new Promise<void>((resolve) => {
+                const url = new URL(second.url);
+                const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, { method: 'PUT', headers: second.headers });
+                req.on('error', () => resolve());
+                req.on('response', (response) => { response.resume(); resolve(); });
+                req.write(bytes.subarray(0, bytes.length / 2), () => {
+                    setTimeout(() => { req.destroy(); resolve(); }, 100);
+                });
+            });
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+            const after = await env.client.send(new HeadObjectCommand({ Bucket: env.config.bucket, Key: first.storageId! }));
+            expect(after.ETag).toBe(before.ETag);
+            expect(after.ContentLength).toBe(bytes.byteLength);
+            expect(after.Metadata?.['or3-intent']).toBe(first.intentId);
+            const { download, hash } = await downloadHash(env, bytes);
+            expect(download.verifiedContent).toEqual({ hash: sha256HashOf(bytes), sizeBytes: bytes.byteLength });
+            expect(hash).toBe(sha256HashOf(bytes));
+            // The committed original's intent replays; the interrupted intent converges
+            // on the identical committed bytes only through its own reservation.
+            await env.adapter.commit({} as H3Event, commitInput(env, bytes, first.intentId!, first.storageId!));
+            await env.adapter.commit({} as H3Event, commitInput(env, bytes, second.intentId!, second.storageId!));
+        } finally { await env.cleanup(); }
+    }, 60_000);
+
+    it('converges concurrent uploads of identical bytes under separate intents', async () => {
+        const env = environment();
+        try {
+            const bytes = randomBytes(32 * 1024);
+            const a = await presign(env, bytes);
+            const b = await presign(env, bytes);
+            expect((await fetch(a.url, { method: 'PUT', headers: a.headers, body: bytes })).ok).toBe(true);
+            expect((await fetch(b.url, { method: 'PUT', headers: b.headers, body: bytes })).ok).toBe(true);
+            // B's PUT replaced A's metadata. Without a committed marker A must still fail.
+            await expect(env.adapter.commit({} as H3Event, commitInput(env, bytes, a.intentId!, a.storageId!)))
+                .rejects.toMatchObject({ statusCode: 400 });
+            await env.adapter.commit({} as H3Event, commitInput(env, bytes, b.intentId!, b.storageId!));
+            await env.adapter.commit({} as H3Event, commitInput(env, bytes, a.intentId!, a.storageId!));
+            expect((await downloadHash(env, bytes)).hash).toBe(sha256HashOf(bytes));
+        } finally { await env.cleanup(); }
+    }, 60_000);
+
+    it('reports missing keys as 404 on HEAD, GET and the adapter boundary', async () => {
+        const env = environment();
+        try {
+            const bytes = randomBytes(16);
+            const key = `${env.config.keyPrefix}${env.workspaceId}/${sha256HashOf(bytes)}`;
+            for (const command of [
+                new HeadObjectCommand({ Bucket: env.config.bucket, Key: key }),
+                new GetObjectCommand({ Bucket: env.config.bucket, Key: key }),
+            ]) {
+                const error = await env.client.send(command as HeadObjectCommand).then(() => undefined, (e: unknown) => e);
+                expect(isS3NotFoundError(error)).toBe(true);
+            }
+            await expect(env.adapter.presignDownload({} as H3Event, { workspaceId: env.workspaceId, hash: sha256HashOf(bytes) }))
+                .rejects.toMatchObject({ statusCode: 404 });
+            await expect(env.adapter.commit({} as H3Event, commitInput(env, bytes, 'missing-intent', key)))
+                .rejects.toMatchObject({ statusCode: 404 });
+        } finally { await env.cleanup(); }
     }, 60_000);
 });

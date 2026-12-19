@@ -29,3 +29,21 @@ disposable-bucket probe on 2026-11-05 verified If-None-Match overwrite rejection
 concurrent-create exclusion, immutable version reads and exact-version removal
 while a retained tombstone still rejects stale uploads. This evidence does not
 authorize turning on cleanup or changing an existing bucket's versioning.
+
+Transport resilience (provider-only, no activation change):
+
+- Qualification probes are bounded by 15-second abort signals and are re-run
+  after a failure instead of caching the rejection. A 412 on the probe's own
+  fresh key is accepted only after reading back this namespace's probe and its
+  version ID; the overwrite probe must still fail with exactly 412.
+- Allocation, publication and retirement treat `409 ConditionalRequestConflict`
+  as contention and re-read the winner (three reads at most), including a
+  retirement whose HEAD is visible before its GET; a mismatched or missing
+  receipt still fails closed.
+- Receipt and payload reads have per-chunk idle watchdogs while keeping full
+  SHA-256 hashing, exact sizes and the 4,096-byte receipt cap. Payload
+  verification allows 15 seconds to the first byte.
+- Download presigning reads the publication and current HEAD in one parallel
+  round trip and does not re-qualify the bucket; writers still do. Download
+  filenames are sanitized (lone surrogates, control characters, separators)
+  before they are percent-encoded.
