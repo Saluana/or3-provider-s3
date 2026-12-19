@@ -63,7 +63,7 @@ The adapter only registers when the host app has auth and storage enabled and th
 | `OR3_STORAGE_S3_ENDPOINT` | No | AWS default | Custom HTTP(S) endpoint URL (R2, MinIO, B2), without credentials, query, or fragment. Must be HTTPS unless `OR3_STORAGE_S3_ALLOW_INSECURE_HTTP=true` |
 | `OR3_STORAGE_S3_SESSION_TOKEN` | No | — | Session token for temporary credentials |
 | `OR3_STORAGE_S3_FORCE_PATH_STYLE` | No | `false` | Use path-style URLs instead of virtual-hosted. Required by MinIO and many S3-compatible hosts |
-| `OR3_STORAGE_S3_KEY_PREFIX` | No | `''` | Key prefix inside the bucket. Leading/trailing slashes are trimmed and a trailing slash is added |
+| `OR3_STORAGE_S3_KEY_PREFIX` | No | `''` | Key prefix inside the bucket. Leading/trailing slashes are trimmed and a trailing slash is added. At most 512 bytes; control characters (including a trailing CR/LF), `\`, `?`, `#`, empty segments (`a//b`), and `.`/`..` segments are rejected at startup |
 | `OR3_STORAGE_S3_URL_TTL_SECONDS` | No | `900` | Presigned URL lifetime in seconds. Integer from 1 to 3600 |
 | `OR3_STORAGE_S3_REQUIRE_CHECKSUM` | No | `true` | Checksum enforcement is mandatory. Setting it to `false` is rejected at startup |
 | `OR3_STORAGE_S3_ALLOW_INSECURE_HTTP` | No | `false` | Set `true` to allow an `http://` endpoint (development only) |
@@ -78,13 +78,59 @@ Notes:
 
 ## How It Works
 
-Server-side S3 calls use a 2-second connection timeout and a 5-second response
-timeout that throws on expiry. The SDK uses standard retry mode with at most
-three attempts per operation. A stalled HEAD or commit-marker write is retried
-individually, without re-uploading the file. A marker write that succeeded but
-lost its response is verified through the existing conditional-write replay
-path. These settings do not change direct browser upload/download timeouts or
+### Server-side transport
+
+- **One pooled client per configuration.** The registered adapter and admin
+  actions share a keep-alive `S3Client` keyed by a one-way SHA-256 fingerprint
+  of the endpoint, region, path style, access key ID, hashed secret and session
+  token, timeouts and attempt count. Raw secrets are never used as keys or
+  logged. The pool holds at most eight configurations (for example after
+  credential rotation); an evicted client is destroyed after a two-minute grace
+  period so in-flight requests can finish. Nitro's `close` hook releases the pool.
+- **Explicit agents.** HTTP and HTTPS keep-alive agents (up to 256 sockets, 64
+  idle) are created with the client. Without an explicit HTTP agent the SDK
+  creates one agent per concurrent request on a cold client, so a burst opens a
+  new socket set per request instead of reusing one.
+- **Timeouts and retries.** Each attempt has a 2-second connection timeout and a
+  5-second timeout to response headers that throws on expiry. The SDK uses
+  standard retry mode with at most three attempts per operation. Calls that
+  move object bytes allow 15 seconds to the first byte: legacy MD5
+  verification, generation payload verification, chat attachment reads (still
+  capped at 30 seconds overall) and template media reads. Template uploads
+  allow 15–60 seconds, scaled by size. Commit-marker writes and reads and each
+  usage-listing page are also capped at 20 seconds across all attempts, which
+  bounds them even on an injected client without timeouts.
+- **Body watchdogs.** The SDK stops timing a request when headers arrive, so a
+  host that stalls mid-body would otherwise hang the read. The SDK also parses
+  XML bodies (error responses, listings) inside `send()`, out of reach of a
+  caller's watchdog. The hardened client therefore bounds every response body
+  at the transport: while there is room to receive, each gap between chunks
+  may last at most the attempt's header timeout, and at most 5 seconds for an
+  error (status 400 or above). A stalled body fails the attempt with a
+  retryable `TimeoutError` and its socket is closed; a slow reader applying
+  backpressure is not a stall. Every server-side body read also has a per-chunk
+  idle watchdog (5 seconds for commit markers, 15 seconds for object bytes) and
+  a size cap (16 KiB markers, 25 MiB template media, the declared size for
+  legacy verification). A stalled or oversized body is abandoned and its socket
+  closed.
+- **Retry-safe commit.** A stalled HEAD or commit-marker write is retried
+  individually, without re-uploading the file. A marker write that succeeded but
+  lost its response is verified through the conditional-write replay path.
+  Marker writes carry `Content-Length` and `x-amz-checksum-sha256`.
+- **Download presigning.** The commit-marker and object HEADs run in parallel;
+  the marker result takes precedence, so a missing marker is always 404.
+
+These settings do not change direct browser upload/download timeouts or
 eliminate latency at the storage host.
+
+Code that constructs `S3StorageGatewayAdapter` directly without a `client` gets
+its own hardened client and may call `adapter.destroy()` to release it. An
+injected client is never destroyed by the adapter. `createHardenedS3Client()`,
+`getPooledS3Client()` and `destroyPooledS3Clients()` are exported from
+`dist/runtime/server/storage/s3-client.js`, which imports only the AWS SDK and
+Node built-ins.
+
+### Request flow
 
 The provider implements the storage gateway contract. The host app's presign, commit, and delete routes call into it; file bytes always move directly between the browser and S3.
 
@@ -126,11 +172,16 @@ Keys are derived, not client-chosen. The object key is always `<prefix><workspac
 - **Server-only credentials.** The `S3Client` is built with your access key and secret inside the Nitro server. The browser only ever receives signed URLs.
 - **Short-lived URLs.** Signed URLs default to 15 minutes. The hard cap is one hour, even if a caller asks for longer.
 - **Operation scope.** A signed `PUT` URL can only upload; a signed `GET` URL can only download. The host endpoint requires live canonical workspace metadata, and the adapter additionally requires both the blob and commit marker before signing.
-- **Key validation.** Workspace IDs must match `[a-zA-Z0-9_-]+`. SHA-256 hashes may use uppercase or lowercase hex, with or without the `sha256:` prefix; they are normalized to lowercase `sha256:<64 hex>` in object keys, upload metadata, checksums, and reservations. This matches the host's canonical download lookup. A caller-supplied `storage_id` that does not match the derived key is rejected with 400 on download, commit, and delete.
+- **Key validation.** Workspace IDs must match `[a-zA-Z0-9_-]+` and be at most 256 characters. SHA-256 hashes may use uppercase or lowercase hex, with or without the `sha256:` prefix; they are normalized to lowercase `sha256:<64 hex>` in object keys, upload metadata, checksums, and reservations. This matches the host's canonical download lookup. A caller-supplied `storage_id` that does not match the derived key is rejected with 400 on download, commit, and delete.
 - **Upload binding.** Presigned uploads require the declared `Content-Length` and an `x-amz-checksum-sha256` header (or `Content-MD5` for legacy originals). Commit verifies the stored object's size, MIME type, checksum, and workspace/hash/intent metadata. A paired sync provider enforces the original reservation expiry for both active and consumed intents. After expiry, obtain a fresh presign and upload again before committing its new intent. Without paired intent support, commit enforces the signed metadata expiry (410 when expired). A mismatch fails the commit without deleting the stored blob; a malformed request must not erase a previously committed object.
 - **Safe downloads.** The host supplies canonical response overrides. Generic or active content is signed as an `application/octet-stream` attachment; supported raster images and PDFs may remain inline. S3 direct responses cannot add `X-Content-Type-Options`, so the attachment/octet-stream policy is applied in the signed request.
 - **Empty files.** Zero-byte uploads are accepted when the signed size and checksum match.
-- **Retry-safe commit.** The commit marker is written with `IfNoneMatch: *`. Concurrent commits, retries within the original intent lifetime after a transient sync/marker failure, and a newly verified upload of the same content succeed when the existing marker matches the workspace, canonical hash, storage ID, size, and normalized MIME. A conflicting marker returns 409. Failed intent consumption cannot create a marker.
+- **Retry-safe commit.** The commit marker is written with `IfNoneMatch: *`. Concurrent commits, retries within the original intent lifetime after a transient sync/marker failure, and a newly verified upload of the same content succeed when the existing marker matches the workspace, canonical hash, storage ID, size, and normalized MIME. A conflicting marker returns 409. If the conditional write conflicts (409/412) but no marker is readable yet, commit returns a retryable 503 `S3 commit marker temporarily unavailable`. Failed intent consumption cannot create a marker.
+- **Concurrent identical uploads.** When two intents upload the same SHA-256 bytes, the later PUT's metadata names only one intent. The other intent's commit succeeds only with paired intent support, a matching object-store SHA-256 checksum, size and MIME, and an existing marker that already matches; its own reservation is still consumed, so quota and expiry are enforced. Without a matching marker it fails with 400 as before. Legacy MD5 objects are never adopted this way.
+- **Legacy verification errors.** MD5 verification requires the HEAD's ETag and pins the GET to it. A missing ETag or an S3/stream failure returns 502 `S3 legacy verification failed`; an object replaced between HEAD and GET returns a retryable 503 `Uploaded object changed during verification`; a missing object returns 404. Raw SDK errors are not returned.
+- **Upload MIME.** Presign rejects an empty, non-printable-ASCII, or over-255-character MIME type with 400 before reserving quota.
+- **Download filenames.** Filenames are truncated to 180 code points without splitting surrogate pairs, and unpaired surrogates are removed, so encoding the disposition cannot fail.
+- **Diagnostics.** Upstream failures and integrity anomalies log one structured line, `[or3-provider-s3] <event> {...}`, with the operation, workspace ID, a short hash prefix, and the SDK error name, code, HTTP status and request ID. Credentials, error messages, object URLs and presigned URLs are never logged. `committed_marker_without_blob` means a commit marker exists without its object and should be investigated from backups.
 - **Intent model.** Uploads are tied to a server-issued `intent_id`. Sync providers must implement both reservation and consumption or neither; partial support fails upload and commit with 503 before signing or accessing S3. Optional workspace quotas require the complete pair. Without either capability, uploads remain available only without a hard workspace quota. Providers that consume reservations must retain an exact consumed receipt and accept an identical retry until its original expiry without consuming it again; expired or changed intent tuples must fail.
 - **Size cap.** Uploads larger than 1 GiB are rejected with 413 before any URL is signed.
 - **HTTPS by default.** Plain-HTTP endpoints fail startup unless `OR3_STORAGE_S3_ALLOW_INSECURE_HTTP=true` is set explicitly (local development only).
@@ -166,6 +217,8 @@ Listing is restricted to the selected workspace prefix, bounded to 10,000
 objects (or a smaller `limit`), and reports unavailable/partial totals explicitly.
 Objects with ambiguous or foreign metadata remain unclassified. This is a
 non-atomic observation, never permission to delete objects or release quota.
+The three canonical totals are queried concurrently, and the object scan lists
+up to 1,000 keys per request.
 
 The storage credential needs `ListBucket` on the configured workspace prefixes
 for object totals. Without it, canonical totals remain available and the object
@@ -242,6 +295,16 @@ OR3_S3_INTEGRATION_TESTS=true bun run test src/runtime/server/storage/__tests__/
 ```
 
 The live suite also covers legacy MD5 originals, verified download proofs, and rejection of corrupted legacy bytes. Each case uses a unique workspace key and removes its own blobs/markers in `finally`.
+
+The same opt-in run includes host qualification cases that any MinIO or Hippius
+run must pass before the host is used:
+
+- **P0-Q1:** a signed PUT with a corrupted body (correct length) is rejected with
+  400 and never creates the object.
+- **P0-Q2:** an overwrite PUT interrupted half-way leaves the committed object's
+  ETag, length, metadata and bytes intact.
+- Two intents uploading identical bytes converge only after one commits.
+- Missing keys are reported as 404 (`NotFound`/`NoSuchKey`) by HEAD, GET and the adapter.
 The report is a repeatable verification artifact. Host browser qualification is
 `bun run test:e2e:file-backup:s3` in OR3 Chat with the disposable S3 environment
 set. It uses Basic Auth + SQLite, exercises browser CORS, interrupted uploads,
@@ -266,6 +329,11 @@ both. The test credential needs CORS configuration and object cleanup permission
 | Upload or commit fails with 503 for intent support | Workspace quota needs paired reservation/consumption support, or the sync provider exposes only one half | Configure a provider implementing both `reserveUploadIntent` and `consumeUploadIntent`; neither is allowed only without a hard quota |
 | Download fails with a signature error | Clock skew or a URL used after expiry | Check server/client clocks; presign a fresh URL |
 | `S3 HEAD failed` / `S3 commit marker write failed` (502) | Endpoint, region, bucket, or credentials mismatch, or the key lacks `GetObject`/`PutObject`/`HeadObject`/`DeleteObject` permissions | Verify endpoint/region/bucket and the access key's bucket policy |
+| Commit: `S3 commit marker temporarily unavailable` / `Uploaded object changed during verification` (503) | A concurrent marker write is not readable yet, or a legacy object was replaced during verification | Retry the commit; the upload does not need to be repeated |
+| Commit: `S3 legacy verification failed` / `S3 commit marker verification failed` (502) | The host stalled or failed while returning bytes, or omitted the ETag | Check the structured `[or3-provider-s3]` warning (error name, status, request ID) and host health |
+| Upload: `Invalid mime_type` (400) | The declared MIME type is empty, too long, or contains non-printable characters | Send a plain `type/subtype` value |
+| Startup: `OR3_STORAGE_S3_KEY_PREFIX must be at most 512 bytes ...` | The prefix contains `.`/`..` or empty (`a//b`) segments, `\`, `?`, `#`, or control characters (a trailing newline from a secret file counts) | Use a plain slash-separated prefix without trailing CR/LF |
+| Log: `committed_marker_without_blob` | A commit marker exists but its object is missing | Treat as data loss for that object; check bucket lifecycle rules and restore from backup |
 | Uploads work but download URLs 404 | `OR3_STORAGE_S3_KEY_PREFIX` changed between upload and download | Keep the prefix stable; keys are derived from it |
 
 ## Compatibility
@@ -317,6 +385,20 @@ provider registration, migration or production deletion is activated.
 When publication verification finds an allocated generation with no payload,
 it reports `ERR_GENERATION_BYTES_MISSING`. The host can recover the upload
 without treating transient S3 failures as missing content.
+
+Every qualification call is bounded by a 15-second abort signal, so a client
+without request timeouts cannot hang it. A failed qualification is not cached;
+the next write re-probes. If the probe's create returns 412 after an SDK retry
+(a lost acknowledgement), the store reads the probe back and continues only if
+it holds this namespace and a version ID; the overwrite probe must still fail
+with exactly 412. Contended receipt writes accept `409 ConditionalRequestConflict`
+as well as 412 and re-read the winner up to three times before failing closed;
+retirement does the same when a 409 winner's HEAD is visible before its GET.
+Payload verification allows 15 seconds to the first byte. Receipt and payload body reads have idle watchdogs (`streamIdleTimeoutMs`,
+default 10 seconds for receipts and 15 seconds for payload hashing) and keep the
+4,096-byte receipt cap. Download presigning skips re-qualification, reads the
+publication receipt and the current HEAD in parallel, and issues an extra
+version HEAD only when the current version differs from the published one.
 
 See [qualification and failure cases](docs/generation-qualification.md) and the
 host's `public/_documentation/cloud/provider-s3.md` for activation prerequisites

@@ -8,8 +8,9 @@ import { registerProviderAdminAdapter } from '~~/server/admin/providers/registry
 import { s3StorageAdminAdapter } from '../admin/adapters/storage-s3';
 import { validateS3StorageConfig } from '../storage/s3-config';
 import { createS3StorageGatewayAdapter } from '../storage/s3-storage-gateway-adapter';
+import { destroyPooledS3Clients } from '../storage/s3-client';
 
-export default defineNitroPlugin(() => {
+export default defineNitroPlugin((nitroApp) => {
     const config = useRuntimeConfig();
     const diagnostics = validateS3StorageConfig(config);
     for (const warning of diagnostics.warnings) {
@@ -30,4 +31,6 @@ export default defineNitroPlugin(() => {
         create: createS3StorageGatewayAdapter,
     });
     registerProviderAdminAdapter(s3StorageAdminAdapter);
+    // Release pooled keep-alive sockets on shutdown.
+    nitroApp?.hooks?.hook('close', () => { destroyPooledS3Clients(); });
 });
