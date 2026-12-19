@@ -19,9 +19,9 @@
             "~/*": ["../or3-chat/app/*"],
             "~": ["../or3-chat/app"],
             "~/types/*": ["../or3-chat/types/*"],
-            "#imports": ["./src/shims/imports.ts"]
+            "#imports": ["../or3-chat/node_modules/nuxt/dist/app/index.d.ts"]
         }
     },
-    "include": ["src/**/*.ts"],
+    "include": ["../or3-chat/.nuxt/types/runtime-config.d.ts", "src/**/*.ts"],
     "exclude": ["node_modules", "dist"]
 }
