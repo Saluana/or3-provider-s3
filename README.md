@@ -2,7 +2,7 @@
 
 S3-compatible storage provider for [OR3 Chat](https://github.com/or3-chat/or3-chat) — blob uploads and downloads through server-signed presigned URLs.
 
-Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.22.1** in `.node-version`.
+Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
 ## What It Provides
 
