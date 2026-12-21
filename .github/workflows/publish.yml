@@ -26,10 +26,10 @@ jobs:
           path: provider
       # Full provider tests exercise the host contract through the sibling checkout.
       # Set OR3_CHAT_CONTRACT_REF as a repository variable to a reviewed Chat
-      # commit SHA. The default is the current coordinated Chat revision.
+      # commit SHA. Use the same host as SQLite 0.0.38 for immutable generations.
       - name: Validate OR3 Chat contract reference
         env:
-          CONTRACT_REF: ${{ vars.OR3_CHAT_CONTRACT_REF || '4aa90134c22877add35a219a3cd957f1cf63e911' }}
+          CONTRACT_REF: ${{ vars.OR3_CHAT_CONTRACT_REF || '2f34682144f8cef26f76248cebf2c62f4c1178f8' }}
         run: |
           if ! [[ "$CONTRACT_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'OR3_CHAT_CONTRACT_REF must be a 40-character commit SHA.' >&2
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Saluana/or3-chat
-          ref: ${{ vars.OR3_CHAT_CONTRACT_REF || '4aa90134c22877add35a219a3cd957f1cf63e911' }}
+          ref: ${{ vars.OR3_CHAT_CONTRACT_REF || '2f34682144f8cef26f76248cebf2c62f4c1178f8' }}
           path: or3-chat
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
