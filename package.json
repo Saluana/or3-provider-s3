@@ -35,30 +35,35 @@
         "type-check": "tsc --noEmit",
         "type-check:standalone": "tsc -p tsconfig.release.json --noEmit",
         "test": "vitest run",
-        "test:e2e:generations": "vitest run --config vitest.generations.config.ts --reporter=dot --reporter=json --outputFile.json=output/generation-qualification.json"
+        "test:e2e:generations": "vitest run --config vitest.generations.config.ts --reporter=dot --reporter=json --outputFile.json=output/generation-qualification.json",
+        "prepare": "patch-package --error-on-fail"
     },
     "publishConfig": {
         "access": "public",
         "provenance": true
     },
     "dependencies": {
-        "@aws-sdk/client-s3": "^3.1156.0",
-        "@aws-sdk/s3-request-presigner": "^3.1156.0"
+        "@aws-sdk/client-s3": "^3.1194.0",
+        "@aws-sdk/s3-request-presigner": "^3.1194.0"
     },
     "peerDependencies": {
         "@nuxt/kit": "^3.0.0 || ^4.0.0",
         "nuxt": "^3.0.0 || ^4.0.0"
     },
     "devDependencies": {
-        "@eslint/js": "^9.39.1",
-        "@nuxt/module-builder": "^1.0.2",
-        "@types/node": "^24.10.1",
-        "eslint": "^9.39.1",
+        "@eslint/js": "^9.39.5",
+        "@nuxt/module-builder": "^1.0.4",
+        "@types/node": "^24.19.5",
+        "eslint": "^9.39.5",
         "h3": "^1.15.11",
-        "or3-provider-sqlite": "0.0.27",
+        "or3-provider-sqlite": "0.0.38",
         "pathe": "^2.0.3",
         "typescript": "^5.9.3",
-        "typescript-eslint": "^8.46.2",
-        "vitest": "^4.1.12"
+        "typescript-eslint": "^8.76.0",
+        "vitest": "^4.1.12",
+        "patch-package": "8.0.1"
+    },
+    "overrides": {
+        "tar": "8.1.12"
     }
 }
