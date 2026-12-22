@@ -2,7 +2,7 @@
 
 S3-compatible storage provider for [OR3 Chat](https://github.com/or3-chat/or3-chat) — blob uploads and downloads through server-signed presigned URLs.
 
-Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.22.1** in `.node-version`.
+Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
 ## What It Provides
 
@@ -433,3 +433,13 @@ the current ETag and object version when available. The host checks membership,
 canonical metadata, length and digest before model dispatch. S3 still serves
 the original to the host. The separate generation gateway remains disabled.
 Older installed adapters without this method continue to use inline requests.
+
+### Local dependency maintenance
+
+Use the pinned Bun version and `bun install --frozen-lockfile`. The development
+toolchain overrides `tar` to 8.1.12 for security fixes. The prepare script
+applies a compatibility patch to `@mapbox/node-pre-gyp` 2.0.3 for promise-based
+archive creation and stream extraction. Keep the override, patch and prepare
+step together until the upstream dependency supports a patched tar release.
+After changing them, verify a clean install, build, tests and a packed install
+in OR3 Chat. The host manages its own transitive dependency fixes.
