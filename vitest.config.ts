@@ -14,5 +14,6 @@ export default defineConfig({
         include: ['src/**/__tests__/**/*.test.ts'],
         exclude: ['node_modules', 'dist'],
         testTimeout: 10000,
+        maxWorkers: process.env.CI ? undefined : (Number(process.env.VITEST_MAX_WORKERS) || 4),
     },
 });
