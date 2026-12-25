@@ -12,9 +12,16 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded pull request runs only. Pushes, tags and manual runs each get
+# their own group, so they are never cancelled or queued behind another run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   qualify:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     defaults:
@@ -47,11 +54,28 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
+      # Release tags build the published archive, so they skip the shared cache.
+      - name: Restore Bun package cache
+        id: bun_cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('provider/bun.lock', 'or3-chat/bun.lock') }}
+          restore-keys: bun-clean-v1-${{ runner.os }}-${{ runner.arch }}-
+      # copyfile keeps patch-package edits out of Bun's cached package files.
       - name: Prepare OR3 Chat host types
         working-directory: or3-chat
-        run: bun install --frozen-lockfile
+        run: bun install --frozen-lockfile --backend=copyfile
       - run: npm install --global npm@11
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --backend=copyfile
+      # Only main saves, so pull requests never evict each other's caches.
+      - name: Save Bun package cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bun_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.bun_cache.outputs.cache-primary-key }}
       - name: Verify release version
         run: |
           set -euo pipefail
@@ -150,6 +174,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: qualify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
