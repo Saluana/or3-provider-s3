@@ -196,7 +196,8 @@ export async function consumeBoundedStream(body: unknown, options: BoundedStream
  * expose `.buffer` safely. */
 export async function readBoundedBytes(body: unknown, options: Omit<BoundedStreamOptions, 'onChunk'>): Promise<Buffer> {
     const chunks: Uint8Array[] = [];
-    const total = await consumeBoundedStream(body, { ...options, onChunk: (chunk) => { chunks.push(chunk); } });
+    // A source may reuse its backing buffer as soon as we ask for the next chunk.
+    const total = await consumeBoundedStream(body, { ...options, onChunk: (chunk) => { chunks.push(new Uint8Array(chunk)); } });
     const bytes = Buffer.allocUnsafeSlow(total);
     let offset = 0;
     for (const chunk of chunks) {
