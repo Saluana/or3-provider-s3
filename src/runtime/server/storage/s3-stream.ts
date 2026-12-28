@@ -114,7 +114,8 @@ function toChunkSource(body: unknown): ChunkSource {
         if (isWebStream(stream)) return webSource(stream);
     }
     if (body && typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function') {
-        return nodeSource(Readable.from(body as AsyncIterable<unknown>));
+        // Prefetching can strand iterator cleanup behind another read after overflow.
+        return nodeSource(Readable.from(body as AsyncIterable<unknown>, { highWaterMark: 0 }));
     }
     throw new TypeError('Unsupported S3 response body');
 }

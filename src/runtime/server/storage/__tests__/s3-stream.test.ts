@@ -33,6 +33,7 @@ describe('bounded S3 body reads', () => {
     it.each([
         ['Node Readable', () => Readable.from([Buffer.from('ab'), Buffer.from('c')])],
         ['Web ReadableStream', () => new Response('abc').body!],
+        ['Async iterable', async function* () { yield 'ab'; yield 'c'; }],
         ['SDK mixin', () => ({ transformToWebStream: () => new Response('abc').body! })],
         ['Uint8Array', () => new TextEncoder().encode('abc')],
     ])('reads a complete %s body', async (_label, body) => {
@@ -93,6 +94,26 @@ describe('bounded S3 body reads', () => {
         await expect(consumeBoundedStream(stream, { idleTimeoutMs: 5_000, maxBytes: 4 }))
             .rejects.toBeInstanceOf(S3StreamLimitError);
         expect(stream.destroyed).toBe(true);
+    });
+
+    it('stops an async iterable at overflow without starting a second read', async () => {
+        const blocked = Promise.withResolvers<void>();
+        let reads = 0;
+        let released = false;
+        async function* body() {
+            try {
+                reads++;
+                yield Buffer.from('too large');
+                reads++;
+                await blocked.promise;
+            } finally { released = true; }
+        }
+        try {
+            await expect(consumeBoundedStream(body(), { idleTimeoutMs: 1_000, maxBytes: 2 }))
+                .rejects.toBeInstanceOf(S3StreamLimitError);
+            await new Promise<void>(resolve => setImmediate(resolve));
+            expect({ reads, released }).toEqual({ reads: 1, released: true });
+        } finally { blocked.resolve(); }
     });
 
     it('releases the body when onChunk throws', async () => {
