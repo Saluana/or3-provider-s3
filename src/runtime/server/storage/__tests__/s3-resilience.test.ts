@@ -89,6 +89,24 @@ describe('real SDK transport bounds', () => {
         expect(requests.filter((entry) => entry.startsWith('GET '))).toHaveLength(1);
     }, 20_000);
 
+    it.each([0, 1])('checks the final listing page against its reported KeyCount of %i', async keyCount => {
+        handler = (req, res) => {
+            const second = new URL(req.url!, endpoint).searchParams.get('continuation-token') === 'next';
+            const page = second
+                ? `<IsTruncated>false</IsTruncated><KeyCount>${keyCount}</KeyCount>`
+                : `<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>
+                   <KeyCount>1</KeyCount><Contents><Key>${KEY}</Key><Size>3</Size></Contents>`;
+            res.writeHead(200, { 'content-type': 'application/xml' }).end(`<ListBucketResult>${page}</ListBucketResult>`);
+        };
+        const storage = adapter();
+        try {
+            const result = await storage.observeUsage({} as H3Event, 'ws1');
+            expect(requests).toHaveLength(2);
+            expect(result.objectStore).toMatchObject({ complete: keyCount === 0, scannedObjects: 1, objectBytes: 3 });
+            if (keyCount) expect(result.warnings).toContain('object_listing_unavailable_or_malformed');
+        } finally { storage.destroy(); }
+    });
+
     it('issues presign-download HEADs in parallel', async () => {
         const waiting: Array<() => void> = [];
         handler = (_req, res, path) => {
