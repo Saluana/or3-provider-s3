@@ -510,15 +510,16 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         }
         const Bucket = this.cfg.bucket;
         try {
+            const abortSignal = AbortSignal.timeout(CHAT_ATTACHMENT_DEADLINE_MS);
             // Never read staging keys or objects without their commit marker.
-            await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: buildS3MarkerKey(key) }));
-            const head = await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: key }));
+            await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: buildS3MarkerKey(key) }), { abortSignal });
+            const head = await this.clientInstance.send(new HeadObjectCommand({ Bucket, Key: key }), { abortSignal });
             if (!head.ETag) throw new Error('Missing object identity');
             // Body-bearing GET: a slow first byte is not a failure. The overall
             // deadline still bounds the stream the host consumes.
             const object = await this.clientInstance.send(new GetObjectCommand({
                 Bucket, Key: key, IfMatch: head.ETag, VersionId: head.VersionId,
-            }), { abortSignal: AbortSignal.timeout(CHAT_ATTACHMENT_DEADLINE_MS), requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
+            }), { abortSignal, requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
             if (!object.Body) throw new Error('Missing object body');
             return new Response(object.Body.transformToWebStream());
         } catch (error) {
