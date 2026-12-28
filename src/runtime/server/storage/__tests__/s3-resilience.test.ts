@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 import type { H3Event } from 'h3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { S3StorageGatewayAdapter } from '../s3-storage-gateway-adapter';
@@ -188,6 +189,28 @@ describe('real SDK transport bounds', () => {
             workspace_id: 'ws1', intent_id: 'intent-1', hash: HASH, storage_id: KEY, storage_provider_id: 's3',
             mime_type: 'image/png', size_bytes: 3, name: 'a.png', kind: 'image',
         }), 8_000)).rejects.toMatchObject({ statusCode: 503, statusMessage: 'S3 commit marker temporarily unavailable' });
+    });
+
+    it('releases a chat GET when the SDK cannot convert its body to a Web stream', async () => {
+        handler = (req, res) => {
+            if (req.method === 'HEAD') res.writeHead(200, { etag: '"e1"' }).end();
+            else stallBody(res, { 'content-length': '100' }, 'partial');
+        };
+        const client = createHardenedS3Client({ endpoint, region: 'us-east-1', forcePathStyle: true, accessKeyId: 't', secretAccessKey: 't' });
+        let body: Readable | undefined;
+        client.middlewareStack.add(next => async args => {
+            const result = await next(args);
+            const stream = (result.output as { Body?: unknown }).Body;
+            // The SDK rejects transformToWebStream() once a caller has paused the body.
+            if (stream instanceof Readable) body = stream.pause();
+            return result;
+        }, { step: 'initialize', name: 'pauseGetBody' });
+        try {
+            await expect(adapter({ client }).readChatAttachment({} as H3Event, {
+                workspaceId: 'ws1', hash: HASH, storageId: KEY,
+            })).rejects.toMatchObject({ statusCode: 502 });
+            expect(body?.destroyed).toBe(true);
+        } finally { client.destroy(); }
     });
 
     it('abandons a stalled template media body', async () => {

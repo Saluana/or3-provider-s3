@@ -520,7 +520,13 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                 Bucket, Key: key, IfMatch: head.ETag, VersionId: head.VersionId,
             }), { abortSignal: AbortSignal.timeout(CHAT_ATTACHMENT_DEADLINE_MS), requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
             if (!object.Body) throw new Error('Missing object body');
-            return new Response(object.Body.transformToWebStream());
+            try {
+                return new Response(object.Body.transformToWebStream());
+            } catch (error) {
+                // No Response took ownership of the GET body.
+                discardBody(object.Body);
+                throw error;
+            }
         } catch (error) {
             const notFound = isS3NotFoundError(error);
             if (!notFound) {
