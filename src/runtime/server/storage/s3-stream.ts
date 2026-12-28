@@ -84,7 +84,8 @@ function webSource(stream: WebStream): ChunkSource {
             reader.cancel(reason).catch(() => {});
         },
         close: async (completed) => {
-            if (!completed && !done) await reader.cancel().catch(() => {});
+            // Cancellation closes the reader immediately, but upstream cleanup can stall.
+            if (!completed && !done) reader.cancel().catch(() => {});
             try { reader.releaseLock(); } catch { /* A pending read keeps the lock until cancellation settles. */ }
         },
     };
