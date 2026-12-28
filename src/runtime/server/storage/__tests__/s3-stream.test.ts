@@ -2,7 +2,7 @@ import { createServer, get, type IncomingMessage, type Server } from 'node:http'
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { PassThrough, Readable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     consumeBoundedStream,
     discardBody,
@@ -75,6 +75,24 @@ describe('bounded S3 body reads', () => {
         const stream = new PassThrough();
         await expect(consumeBoundedStream(stream, { idleTimeoutMs: 50 })).rejects.toBeInstanceOf(S3StreamIdleTimeoutError);
         expect(stream.destroyed).toBe(true);
+    });
+
+    it('times out when a Web body keeps sending empty chunks without any bytes', async () => {
+        vi.useFakeTimers();
+        try {
+            const cancelled = vi.fn();
+            const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    setTimeout(() => controller.enqueue(new Uint8Array()), 30);
+                    setTimeout(() => controller.enqueue(new Uint8Array()), 60);
+                },
+                cancel: cancelled,
+            });
+            const read = consumeBoundedStream(body, { idleTimeoutMs: 100 }).catch(error => error);
+            await vi.advanceTimersByTimeAsync(100);
+            expect(cancelled).toHaveBeenCalledOnce();
+            expect(await read).toBeInstanceOf(S3StreamIdleTimeoutError);
+        } finally { vi.useRealTimers(); }
     });
 
     it('keeps reading while chunks keep arriving within the idle window', async () => {
