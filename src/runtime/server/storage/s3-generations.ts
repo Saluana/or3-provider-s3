@@ -113,6 +113,10 @@ export class S3GenerationStore {
             value.workspaceId !== spec.workspaceId || value.generationId !== spec.generationId || value.hash !== spec.hash ||
             value.sizeBytes !== spec.sizeBytes || value.mimeType !== spec.mimeType || !uuid.test(value.readyReceiptId)) throw new Error('Generation receipt mismatch');
     }
+    private matchesPublication(spec: S3GenerationSpec, value: S3GenerationPublication): void {
+        this.matchesReady(spec, value);
+        if (typeof value.versionId !== 'string' || !value.versionId || value.versionId === 'null') throw new Error('Unversioned publication');
+    }
     private async head(key: string, versionId?: string, options?: SendOptions): Promise<HeadObjectCommandOutput | null> {
         try { return await this.options.client.send(new HeadObjectCommand({ Bucket: this.options.bucket, Key: key, VersionId: versionId }), options); }
         catch (error) { if (absent(error)) return null; throw error; }
@@ -228,7 +232,6 @@ export class S3GenerationStore {
         return { url, headers };
     }
     private async verifyVersion(spec: S3GenerationSpec, versionId: string): Promise<void> {
-        if (!versionId || versionId === 'null') throw new Error('Unversioned publication');
         // Payload bytes: a slow first byte is not a failure (the client's 5 s
         // metadata timeout would kill and retry the whole read).
         const response = await this.options.client.send(new GetObjectCommand({ Bucket: this.options.bucket, Key: this.storageId(spec), VersionId: versionId }),
@@ -271,7 +274,7 @@ export class S3GenerationStore {
             publication = await this.readReceipt<S3GenerationPublication>(ready.storageId + '.published.json', conflict);
         }
         if (!publication) throw new Error('Generation publication missing');
-        this.matchesReady(spec, publication);
+        this.matchesPublication(spec, publication);
         if (publication.readyReceiptId !== ready.readyReceiptId) throw new Error('Generation readiness changed');
         if (publication.versionId !== verifiedVersion) await this.verifyVersion(spec, publication.versionId);
         return publication;
@@ -289,7 +292,7 @@ export class S3GenerationStore {
         if (publicationResult.status === 'rejected') throw publicationResult.reason;
         const publication = publicationResult.value;
         if (!publication) throw new Error('Generation publication missing');
-        this.matchesReady(spec, publication);
+        this.matchesPublication(spec, publication);
         if (currentResult.status === 'rejected') throw currentResult.reason;
         const current = currentResult.value;
         if (!current) throw new Error('Generation bytes missing');
@@ -359,7 +362,7 @@ export class S3GenerationStore {
             claim.storageId !== this.storageId(spec) || claim.sizeBytes !== spec.sizeBytes) throw new Error('Durable generation claim required');
         const publication = await this.readJson<S3GenerationPublication>(claim.storageId + '.published.json');
         if (!publication) throw new Error('Claimed publication missing');
-        this.matchesReady(spec, publication);
+        this.matchesPublication(spec, publication);
         await this.retire(spec, claimId, publication.versionId);
     }
     async removeAbandoned(input: S3GenerationSpec, key: ExternalStorageGenerationUploadClaimKey, coordinator: ExternalStorageGenerationUploadCoordinatorV1): Promise<void> {
