@@ -195,6 +195,16 @@ describe('real SDK transport bounds', () => {
         await expect(bounded(adapter().templateMedia.read(randomUUID()), 5_000)).rejects.toThrow('S3 response body stalled');
     });
 
+    it('does not return a partial S3 response as a complete template image', async () => {
+        handler = (_req, res) => {
+            res.writeHead(206, { 'content-length': '4', 'content-range': 'bytes 0-3/100' }).end('RIFF');
+        };
+        const storage = adapter();
+        try {
+            await expect(storage.templateMedia.read(randomUUID())).rejects.toThrow('Partial template image response');
+        } finally { storage.destroy(); }
+    });
+
     it('sends template uploads with a signed length and SHA-256 checksum', async () => {
         let received: { length?: string; checksum?: string; body?: Buffer } = {};
         handler = async (req, res) => {

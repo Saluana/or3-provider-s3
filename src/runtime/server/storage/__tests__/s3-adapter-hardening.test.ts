@@ -386,6 +386,8 @@ describe('chat attachment and template media transport bounds', () => {
 
     it.each([
         ['complete', () => ({ Body: Readable.from([Buffer.from('img')]), ContentLength: 3 }), 'img'],
+        ['unknown length', () => ({ Body: new Response('img').body }), 'img'],
+        ['truncated body', () => ({ Body: new Response('im').body, ContentLength: 3 }), 'Template image length mismatch'],
         ['oversized header', () => ({ Body: stalled(), ContentLength: 25 * 1024 * 1024 + 1 }), 'Template image exceeds size limit'],
         ['stalled body', () => ({ Body: stalled() }), 'S3 response body stalled'],
     ])('reads template media with bounds (%s)', async (_label, get, expected) => {
