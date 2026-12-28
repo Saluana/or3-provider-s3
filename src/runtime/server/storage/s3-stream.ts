@@ -174,8 +174,13 @@ export async function consumeBoundedStream(body: unknown, options: BoundedStream
                 completed = true;
                 return total;
             }
-            timer.refresh();
             const chunk = toBytes(result.value);
+            if (chunk.byteLength === 0) {
+                // No byte progress. Let the watchdog run even on immediately resolved reads.
+                await new Promise<void>(resolve => setImmediate(resolve));
+                continue;
+            }
+            timer.refresh();
             total += chunk.byteLength;
             if (maxBytes !== undefined && total > maxBytes) {
                 fail(new S3StreamLimitError(maxBytes));
