@@ -356,6 +356,17 @@ describe('chat attachment and template media transport bounds', () => {
         expect(logged()).toContain('chat_attachment_read_failed');
     });
 
+    it('cancels an unread SDK stream when template headers exceed the size limit', async () => {
+        const cancel = vi.fn();
+        const stream = new ReadableStream<Uint8Array>({ cancel });
+        const send: Send = vi.fn(async () => ({
+            Body: { transformToWebStream: () => stream }, ContentLength: 25 * 1024 * 1024 + 1,
+        }));
+        await expect(adapter(send).templateMedia.read('00000000-0000-4000-8000-000000000000'))
+            .rejects.toThrow('Template image exceeds size limit');
+        expect(cancel).toHaveBeenCalledOnce();
+    });
+
     it('binds template uploads to length and SHA-256 with a size-scaled timeout', async () => {
         const send: Send = vi.fn(async () => ({}));
         const bytes = new Uint8Array(3 * 1024 * 1024).fill(7);

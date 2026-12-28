@@ -209,6 +209,20 @@ describe('bounded S3 body reads never leak uncaught errors', () => {
         });
     });
 
+    it('closes an unread async iterable without pulling a chunk', async () => {
+        let closed = false;
+        let pulled = false;
+        const body = {
+            [Symbol.asyncIterator]() { return this; },
+            async next() { pulled = true; return { done: true, value: undefined }; },
+            async return() { closed = true; return { done: true, value: undefined }; },
+        };
+        discardBody(body);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(closed).toBe(true);
+        expect(pulled).toBe(false);
+    });
+
     it('releases a discarded Node body without an uncaught error', async () => {
         const body = await bodies[2]![1]('ab');
         await withoutStrayErrors(async () => { discardBody(body); });

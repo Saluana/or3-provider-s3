@@ -214,6 +214,9 @@ export function discardBody(body: unknown): void {
             if (!body.destroyed) body.destroy();
         } else if (isWebStream(body)) {
             body.cancel().catch(() => {});
+        } else if (body && typeof body === 'object' && !(body instanceof Uint8Array)) {
+            // SDK mixins and async iterables need the same teardown as a started read.
+            toChunkSource(body).close(false).catch(() => {});
         }
     } catch { /* Best effort only. */ }
 }
