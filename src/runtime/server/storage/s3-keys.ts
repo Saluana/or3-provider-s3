@@ -66,3 +66,9 @@ export function sanitizeDownloadFilename(value: unknown): string {
         .replace(/^\.+$/, '');
     return Array.from(cleaned).slice(0, MAX_FILENAME_CODE_POINTS).join('') || 'download';
 }
+
+/** RFC 8187 filename* values exclude these extra characters left by encodeURIComponent. */
+export function encodeDownloadFilename(value: unknown): string {
+    return encodeURIComponent(sanitizeDownloadFilename(value))
+        .replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+}

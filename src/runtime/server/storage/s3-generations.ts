@@ -7,7 +7,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { ExternalStorageGenerationCoordinatorV1 } from '~~/server/storage/gateway/generation-lifecycle';
 import type { ExternalStorageGenerationUploadCoordinatorV1, ExternalStorageGenerationUploadClaimKey } from '~~/server/storage/gateway/generation-upload';
 import type { DownloadPolicy } from '~~/server/utils/storage/download-policy';
-import { assertValidWorkspaceId, isS3NotFoundError, requireS3Hash, sanitizeDownloadFilename } from './s3-keys';
+import { assertValidWorkspaceId, isS3NotFoundError, requireS3Hash, encodeDownloadFilename } from './s3-keys';
 import { S3_BODY_REQUEST_TIMEOUT_MS } from './s3-client';
 import { consumeBoundedStream, discardBody, readBoundedBytes, S3StreamLimitError } from './s3-stream';
 
@@ -301,7 +301,7 @@ export class S3GenerationStore {
         }
         return getSignedUrl(this.options.client, new GetObjectCommand({ Bucket: this.options.bucket, Key: publication.storageId,
             VersionId: publication.versionId, ResponseContentType: policy?.mimeType ?? 'application/octet-stream',
-            ResponseContentDisposition: policy ? `${policy.disposition}; filename*=UTF-8''${encodeURIComponent(sanitizeDownloadFilename(policy.filename))}` : 'attachment' }), { expiresIn: seconds });
+            ResponseContentDisposition: policy ? `${policy.disposition}; filename*=UTF-8''${encodeDownloadFilename(policy.filename)}` : 'attachment' }), { expiresIn: seconds });
     }
     private async retire(spec: S3GenerationSpec, claimId: string, expectedVersion?: string): Promise<void> {
         await this.supported(); const ready = await this.ready(spec);

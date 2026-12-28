@@ -323,6 +323,14 @@ describe('S3 generation download presigning', () => {
         expect(concurrent).toBeGreaterThanOrEqual(2);
     });
 
+    it('escapes reserved punctuation in the signed generation filename', async () => {
+        const f = fixture();
+        f.setRoute(command => command instanceof GetObjectCommand ? f.json({ ...f.ready, versionId: 'v1' }) : f.payloadHead());
+        await f.store.presignDownload(f.spec, 60, { mimeType: 'image/png', disposition: 'inline', filename: 'photo (1).png' });
+        const command = vi.mocked(getSignedUrl).mock.calls.at(-1)![1] as GetObjectCommand;
+        expect(command.input.ResponseContentDisposition).toBe("inline; filename*=UTF-8''photo%20%281%29.png");
+    });
+
     // The host's policy truncates by UTF-16 unit and can split a surrogate
     // pair; encodeURIComponent would throw URIError on the lone half.
     it.each([

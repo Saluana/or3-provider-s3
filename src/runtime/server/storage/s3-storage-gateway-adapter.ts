@@ -27,7 +27,7 @@ import {
     requireS3Hash,
     hashToBase64Checksum,
     isS3NotFoundError,
-    sanitizeDownloadFilename,
+    encodeDownloadFilename,
 } from './s3-keys';
 import { validateS3StorageConfig } from './s3-config';
 import { createHash, randomUUID } from 'node:crypto';
@@ -162,7 +162,7 @@ const SAFE_INLINE_MIME_TYPES = new Set([
 function resolveDownloadHeaders(input: PresignDownloadRequest): {
     mimeType: string;
     disposition: 'inline' | 'attachment';
-    filename: string;
+    encodedFilename: string;
 } {
     const requestedMime = normalizeMime(input.mimeType ?? '');
     const safeInline = SAFE_INLINE_MIME_TYPES.has(requestedMime);
@@ -170,8 +170,7 @@ function resolveDownloadHeaders(input: PresignDownloadRequest): {
     const disposition = safeInline && input.disposition === 'inline'
         ? 'inline'
         : 'attachment';
-    const filename = sanitizeDownloadFilename(input.filename);
-    return { mimeType, disposition, filename };
+    return { mimeType, disposition, encodedFilename: encodeDownloadFilename(input.filename) };
 }
 
 const MAX_UPLOAD_SIZE_BYTES = 1024 * 1024 * 1024;
@@ -600,7 +599,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             Key: key,
             ResponseContentType: downloadHeaders.mimeType,
             ResponseContentDisposition:
-                `${downloadHeaders.disposition}; filename*=UTF-8''${encodeURIComponent(downloadHeaders.filename)}`,
+                `${downloadHeaders.disposition}; filename*=UTF-8''${downloadHeaders.encodedFilename}`,
         });
 
         const url = await getSignedUrl(this.clientInstance as S3Client, command, { expiresIn });
