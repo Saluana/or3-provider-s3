@@ -546,8 +546,10 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             workspaceId: input.workspaceId,
             hash: input.hash,
         });
-        const providedStorageId = input.storageId?.trim();
-        if (providedStorageId && providedStorageId !== derivedKey) {
+        // A prefix may start with a space. Accept the exact S3 key before
+        // applying the existing tolerance for padding around a supplied ID.
+        const trimmedStorageId = input.storageId?.trim();
+        if (trimmedStorageId && input.storageId !== derivedKey && trimmedStorageId !== derivedKey) {
             throw createError({ statusCode: 400, statusMessage: 'storage_id does not match expected object key' });
         }
 

@@ -273,6 +273,17 @@ describe('S3StorageGatewayAdapter', () => {
         expect(signedCall?.[2]).toEqual({ expiresIn: 3600 });
     });
 
+    it('round-trips upload storage IDs containing significant leading spaces', async () => {
+        const { adapter } = makeAdapter({ keyPrefix: ' shared/' });
+        const input = { workspaceId: 'ws1', hash: HASH };
+        const upload = await adapter.presignUpload({} as H3Event, { ...input, mimeType: 'image/png', sizeBytes: 3 });
+        expect(upload.storageId).toBe(` shared/ws1/${HASH}`);
+        await expect(adapter.presignDownload({} as H3Event, { ...input, storageId: upload.storageId }))
+            .resolves.toMatchObject({ storageId: upload.storageId });
+        const command = (signedUrlMock.mock.calls.at(-1) as unknown[])[1] as GetObjectCommand;
+        expect(command.input.Key).toBe(upload.storageId);
+    });
+
     it('rejects download when provided storage_id mismatches derived key', async () => {
         const { adapter } = makeAdapter();
         await expect(adapter.presignDownload({} as H3Event, {
