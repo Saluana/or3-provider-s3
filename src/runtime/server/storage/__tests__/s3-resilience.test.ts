@@ -135,7 +135,8 @@ describe('real SDK transport bounds', () => {
         it.each([
             [412, 'PreconditionFailed', 503, 'Uploaded object changed during verification'],
             [404, 'NoSuchKey', 404, 'Uploaded file not found'],
-        ])('maps an S3 %i during the pinned GET', async (code, name, statusCode, statusMessage) => {
+            [404, 'NoSuchBucket', 502, 'S3 legacy verification failed'],
+        ])('maps an S3 %i %s during the pinned GET', async (code, name, statusCode, statusMessage) => {
             let ifMatch: string | undefined;
             handler = (req, res) => {
                 if (req.method === 'HEAD') { res.writeHead(200, headHeaders).end(); return; }
