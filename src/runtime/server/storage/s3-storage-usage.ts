@@ -105,8 +105,11 @@ export async function observeS3StorageUsage(
             const result = await client.send(new ListObjectsV2Command({ Bucket: config.bucket, Prefix: prefix,
                 MaxKeys: pageSize, ContinuationToken: cursor }), { abortSignal: AbortSignal.timeout(LIST_PAGE_DEADLINE_MS) });
             objectStore.objectBytes ??= 0;
-            if ((result.Contents?.length ?? 0) > pageSize) throw new Error('Oversized page');
-            for (const object of result.Contents ?? []) {
+            const objects = result.Contents ?? [];
+            if (objects.length > pageSize) throw new Error('Oversized page');
+            // No delimiter is requested, so each counted key must have an object entry.
+            if (result.KeyCount !== undefined && result.KeyCount !== objects.length) throw new Error('Inconsistent key count');
+            for (const object of objects) {
                 if (!object.Key?.startsWith(prefix) || keys.has(object.Key) || !Number.isSafeInteger(object.Size) || object.Size! < 0) throw new Error('Invalid object');
                 keys.add(object.Key);
                 objectStore.scannedObjects++;
