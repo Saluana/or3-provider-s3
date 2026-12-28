@@ -287,6 +287,11 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
                 Bucket: this.cfg.bucket, Key: templateMediaKey(this.cfg.keyPrefix, id),
             }), { requestTimeout: S3_BODY_REQUEST_TIMEOUT_MS });
             if (!object.Body) throw new Error('Template image missing');
+            // The template store always requests the complete object.
+            if (object.$metadata?.httpStatusCode === 206) {
+                discardBody(object.Body);
+                throw new Error('Partial template image response');
+            }
             if (typeof object.ContentLength === 'number' && object.ContentLength > TEMPLATE_MEDIA_MAX_BYTES) {
                 discardBody(object.Body);
                 throw new Error('Template image exceeds size limit');
@@ -299,6 +304,9 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             } catch (error) {
                 if (error instanceof S3StreamLimitError) throw new Error('Template image exceeds size limit');
                 throw error;
+            }
+            if (object.ContentLength !== undefined && bytes.byteLength !== object.ContentLength) {
+                throw new Error('Template image length mismatch');
             }
             return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         },
