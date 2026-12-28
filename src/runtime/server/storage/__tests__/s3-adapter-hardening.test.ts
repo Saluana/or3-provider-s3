@@ -75,6 +75,13 @@ function logged(): string {
 }
 
 describe('presignDownload verification', () => {
+    it('escapes filename punctuation reserved by the extended disposition parameter', async () => {
+        const send: Send = vi.fn(async () => ({}));
+        await adapter(send).presignDownload({} as H3Event, { workspaceId: 'ws1', hash: HASH, filename: "Sam's (draft)*.txt" });
+        const command = signedUrlMock.mock.calls.at(-1)![1] as GetObjectCommand;
+        expect(command.input.ResponseContentDisposition).toBe("attachment; filename*=UTF-8''Sam%27s%20%28draft%29%2A.txt");
+    });
+
     it('issues marker and blob HEADs concurrently', async () => {
         const pending: Array<() => void> = [];
         const send: Send = vi.fn((command: unknown) => new Promise(resolve => {
