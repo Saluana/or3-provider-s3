@@ -135,6 +135,25 @@ describe('bounded S3 body reads', () => {
         expect(stream.destroyed).toBe(true);
     });
 
+    it('reports a chunk handler failure even if Web stream cancellation stalls', async () => {
+        const cleanup = Promise.withResolvers<void>();
+        let cancelling = false;
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) { controller.enqueue(new Uint8Array([1])); },
+            cancel() { cancelling = true; return cleanup.promise; },
+        });
+        const failure = new Error('digest failed');
+        const read = consumeBoundedStream(body, {
+            idleTimeoutMs: 100, onChunk: () => { throw failure; },
+        }).catch(error => error);
+        try {
+            const result = await Promise.race([read, new Promise(resolve => setImmediate(resolve, 'pending'))]);
+            expect(cancelling).toBe(true);
+            expect(result).toBe(failure);
+            expect(body.locked).toBe(false);
+        } finally { cleanup.resolve(); }
+    });
+
     it('honors an external abort signal', async () => {
         const stream = stallingNodeStream('partial');
         const controller = new AbortController();
