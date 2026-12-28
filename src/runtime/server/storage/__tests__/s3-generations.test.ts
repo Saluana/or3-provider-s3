@@ -204,6 +204,25 @@ describe('S3 generation conditional-write contention', () => {
         await expect(f.store.allocate(f.spec)).rejects.toThrow('Generation receipt mismatch');
     });
 
+    it.each(['verify', 'download', 'remove'])('rejects a publication missing its immutable version during %s', async operation => {
+        const f = fixture();
+        f.setRoute(qualified(f, command => {
+            if (command instanceof HeadObjectCommand) return f.payloadHead();
+            if (command instanceof GetObjectCommand) return f.json(f.ready);
+            throw new Error('Unexpected mutation');
+        }));
+        const coordinator = {
+            version: 1, storageProviderId: 's3',
+            getGeneration: async () => ({ ...f.ready, state: 'claimed', claimId: 'claim' }),
+        } as unknown as Parameters<S3GenerationStore['removeGeneration']>[2];
+        const result = operation === 'verify' ? f.store.verifyPublication(f.spec)
+            : operation === 'download' ? f.store.presignDownload(f.spec, 60)
+            : f.store.removeGeneration(f.spec, 'claim', coordinator);
+        await expect(result).rejects.toThrow('Unversioned publication');
+        expect(f.send.mock.calls.some(([command]) => command instanceof DeleteObjectCommand ||
+            (command instanceof PutObjectCommand && f.key(command) === f.storageId))).toBe(false);
+    });
+
     it('reads back a publication after a 409 conflict', async () => {
         const f = fixture();
         let publicationReads = 0;
