@@ -272,19 +272,29 @@ describe('real SDK transport bounds', () => {
 
 // An injected client may have no request timeout at all; the SDK parses XML
 // bodies inside send(), where no caller watchdog runs. Operation deadlines
-// must still end the call. (The 20 s deadline is shortened for the test.)
+// must still end the call. (The operation deadlines are shortened for the test.)
 describe('operation deadlines on a client without timeouts', () => {
     let client: S3Client;
 
     beforeEach(() => {
         const timeout = AbortSignal.timeout.bind(AbortSignal);
-        vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 20_000 ? 300 : ms));
+        vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => timeout(ms === 20_000 || ms === 30_000 ? 300 : ms));
         client = new S3Client({
             endpoint, region: 'us-east-1', forcePathStyle: true, credentials: { accessKeyId: 't', secretAccessKey: 't' },
         });
     });
 
     afterEach(() => { client.destroy(); });
+
+    it.each([KEY + '.meta.json', KEY])('ends a chat attachment read stalled on HEAD %s', async (stalledKey) => {
+        handler = (_req, res, path) => {
+            if (path !== stalledKey) res.writeHead(200, { etag: '"e1"' }).end();
+        };
+        await expect(bounded(adapter({ client }).readChatAttachment({} as H3Event, {
+            workspaceId: 'ws1', hash: HASH, storageId: KEY,
+        }), 2_000)).rejects.toMatchObject({ statusCode: 502 });
+        expect(requests.at(-1)).toBe(`HEAD ${stalledKey}`);
+    });
 
     it('ends a listing page whose XML body stalls', async () => {
         handler = (_req, res) => {
