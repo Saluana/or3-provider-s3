@@ -321,6 +321,13 @@ describe('S3StorageGatewayAdapter', () => {
             .rejects.toMatchObject({ statusCode: 502 });
     });
 
+    it('does not confirm deletion when the configured bucket is missing', async () => {
+        const { adapter, send } = makeAdapter();
+        send.mockRejectedValue({ Code: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } });
+        await expect(adapter.deleteObject({} as H3Event, { workspaceId: 'ws1', hash: HASH }))
+            .rejects.toMatchObject({ statusCode: 502 });
+    });
+
     it('rejects a mismatched delete storage_id before issuing an S3 command', async () => {
         const { adapter, send } = makeAdapter();
         await expect(adapter.deleteObject({} as H3Event, {

@@ -17,6 +17,8 @@ export function assertValidWorkspaceId(workspaceId: string): void {
 export function isS3NotFoundError(error: unknown): boolean {
     const e = error as { name?: unknown; Code?: unknown; $metadata?: { httpStatusCode?: unknown } } | null | undefined;
     if (!e || typeof e !== 'object') return false;
+    // A missing bucket also returns 404, but cannot establish object absence.
+    if (e.name === 'NoSuchBucket' || e.Code === 'NoSuchBucket') return false;
     if (e.name === 'NotFound' || e.name === 'NoSuchKey' || e.Code === 'NoSuchKey') return true;
     return e.$metadata?.httpStatusCode === 404;
 }
