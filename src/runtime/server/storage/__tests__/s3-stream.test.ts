@@ -39,6 +39,20 @@ describe('bounded S3 body reads', () => {
         expect((await readBoundedBytes(body(), { idleTimeoutMs: 1_000, maxBytes: 3 })).toString()).toBe('abc');
     });
 
+    it('preserves bytes when a Web body reuses its buffer on the next pull', async () => {
+        const scratch = new Uint8Array(2);
+        let pulls = 0;
+        const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                scratch.set(++pulls === 1 ? [97, 98] : [99, 100]);
+                controller.enqueue(scratch);
+                if (pulls === 2) controller.close();
+            },
+        }, { highWaterMark: 0 });
+        const bytes = await readBoundedBytes(body, { idleTimeoutMs: 1_000, maxBytes: 4 });
+        expect(bytes.toString()).toBe('abcd');
+    });
+
     it('returns bytes that own their whole ArrayBuffer', async () => {
         const bytes = await readBoundedBytes(Readable.from([Buffer.from('ab'), Buffer.from('c')]), { idleTimeoutMs: 1_000 });
         expect(bytes.byteOffset).toBe(0);
