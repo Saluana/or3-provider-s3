@@ -132,6 +132,22 @@ describe('presignDownload verification', () => {
 });
 
 describe('presignUpload input validation', () => {
+    it.each([
+        `md5:${'a'.repeat(32)}`,
+        `MD5:${'A'.repeat(32)}`,
+        'A'.repeat(32),
+        `  md5:${'b'.repeat(32)}  `,
+    ])('rejects legacy MD5 identity %s before reserving or signing', async (hash) => {
+        const reserveUploadIntent = vi.fn();
+        const send: Send = vi.fn();
+        await expect(adapter(send, { getSyncGateway: () => ({ reserveUploadIntent, consumeUploadIntent: vi.fn() }) })
+            .presignUpload({} as H3Event, { workspaceId: 'ws1', hash, mimeType: 'image/png', sizeBytes: 3 }))
+            .rejects.toMatchObject({ statusCode: 400, statusMessage: 'Presigned uploads require SHA-256' });
+        expect(reserveUploadIntent).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        expect(signedUrlMock).not.toHaveBeenCalled();
+    });
+
     it.each(['', '   ', 'image/png\r\nx-amz-acl: public-read', 'image/\u0000png', `image/${'x'.repeat(250)}`, 'image/pñg'])(
         'rejects MIME %j before reserving quota', async (mimeType) => {
             const reserveUploadIntent = vi.fn();

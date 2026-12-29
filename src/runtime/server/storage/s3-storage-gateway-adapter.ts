@@ -428,7 +428,12 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         }
         const mimeType = assertUploadMimeType(input.mimeType);
         const hash = requireS3Hash(input.hash);
-        const legacy = hash.startsWith('md5:');
+        // MD5 is retained only for resolving existing legacy objects. A
+        // browser-replayable PUT for an MD5 identity could replace committed
+        // bytes with a same-length collision while leaving its marker valid.
+        if (!hash.startsWith('sha256:')) {
+            throw createError({ statusCode: 400, statusMessage: 'Presigned uploads require SHA-256' });
+        }
         const key = buildS3ObjectKey({
             keyPrefix: this.cfg.keyPrefix,
             workspaceId: input.workspaceId,
@@ -464,7 +469,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             Key: key,
             ContentType: mimeType,
             ContentLength: input.sizeBytes,
-            ...(legacy ? { ContentMD5: hashToBase64Checksum(hash) } : { ChecksumSHA256: hashToBase64Checksum(hash) }),
+            ChecksumSHA256: hashToBase64Checksum(hash),
             Metadata: {
                 'or3-hash': hash,
                 'or3-workspace': input.workspaceId,
@@ -491,7 +496,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         const headers: Record<string, string> = {
             'Content-Type': mimeType,
             'Content-Length': String(input.sizeBytes),
-            [legacy ? 'Content-MD5' : 'x-amz-checksum-sha256']: hashToBase64Checksum(hash),
+            'x-amz-checksum-sha256': hashToBase64Checksum(hash),
         };
 
         return {

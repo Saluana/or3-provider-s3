@@ -177,7 +177,7 @@ Keys are derived, not client-chosen. The object key is always `<prefix><workspac
 - **Short-lived URLs.** Signed URLs default to 15 minutes. The hard cap is one hour, even if a caller asks for longer.
 - **Operation scope.** A signed `PUT` URL can only upload; a signed `GET` URL can only download. The host endpoint requires live canonical workspace metadata, and the adapter additionally requires both the blob and commit marker before signing.
 - **Key validation.** Workspace IDs must match `[a-zA-Z0-9_-]+` and be at most 256 characters. SHA-256 hashes may use uppercase or lowercase hex, with or without the `sha256:` prefix; they are normalized to lowercase `sha256:<64 hex>` in object keys, upload metadata, checksums, and reservations. This matches the host's canonical download lookup. A caller-supplied `storage_id` that does not match the derived key is rejected with 400 on download, commit, and delete.
-- **Upload binding.** Presigned uploads require the declared `Content-Length` and an `x-amz-checksum-sha256` header (or `Content-MD5` for legacy originals). Commit verifies the stored object's size, MIME type, checksum, and workspace/hash/intent metadata. A paired sync provider enforces the original reservation expiry for both active and consumed intents. After expiry, obtain a fresh presign and upload again before committing its new intent. Without paired intent support, commit enforces the signed metadata expiry (410 when expired). A mismatch fails the commit without deleting the stored blob; a malformed request must not erase a previously committed object.
+- **Upload binding.** Presigned uploads require a SHA-256 identity, the declared `Content-Length`, and an `x-amz-checksum-sha256` header. No browser-facing PUT is issued for a legacy MD5 identity. Commit verifies the stored object's size, MIME type, checksum, and workspace/hash/intent metadata. A paired sync provider enforces the original reservation expiry for both active and consumed intents. After expiry, obtain a fresh presign and upload again before committing its new intent. Without paired intent support, commit enforces the signed metadata expiry (410 when expired). A mismatch fails the commit without deleting the stored blob; a malformed request must not erase a previously committed object.
 - **Safe downloads.** The host supplies canonical response overrides. Generic or active content is signed as an `application/octet-stream` attachment; supported raster images and PDFs may remain inline. S3 direct responses cannot add `X-Content-Type-Options`, so the attachment/octet-stream policy is applied in the signed request.
 - **Empty files.** Zero-byte uploads are accepted when the signed size and checksum match.
 - **Retry-safe commit.** The commit marker is written with `IfNoneMatch: *`. Concurrent commits, retries within the original intent lifetime after a transient sync/marker failure, and a newly verified upload of the same content succeed when the existing marker matches the workspace, canonical hash, storage ID, size, and normalized MIME. A conflicting marker returns 409. If the conditional write conflicts (409/412) but no marker is readable yet, commit returns a retryable 503 `S3 commit marker temporarily unavailable`. Failed intent consumption cannot create a marker.
@@ -195,7 +195,7 @@ Keys are derived, not client-chosen. The object key is always `<prefix><workspac
 Uploads and downloads are direct browser-to-S3 requests, so the bucket must allow CORS from your OR3 origin:
 
 - Methods: `GET`, `PUT`, `HEAD`
-- Allowed headers: `Content-Type`, `Content-MD5`, `x-amz-*`
+- Allowed headers: `Content-Type`, `x-amz-*`
 - Expose headers: `ETag`, `Content-Length`
 - Allowed origins: your OR3 site origin(s)
 
@@ -205,13 +205,14 @@ The exact CORS JSON varies by host; AWS, R2, MinIO, and B2 all support equivalen
 
 New SHA-256 uploads require the `x-amz-checksum-sha256` header and a signed `Content-Length`. The checksum stays in the signed headers rather than being hoisted into the query, including for empty files. Both are returned with the presigned upload response. Commit requests `ChecksumMode: ENABLED` on HEAD and verifies the returned SHA-256 checksum against the declared hash. AWS requires this mode to retrieve checksums ([HeadObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)); SSE-KMS buckets also require the relevant KMS permissions. A startup warning reminds you to confirm your S3 host supports both headers; disabling enforcement (`OR3_STORAGE_S3_REQUIRE_CHECKSUM=false`) is rejected.
 
-Legacy `md5:<32 hex>` identities (and bare/uppercase forms) are accepted for
-existing files and backups. They retain their identity and references; new OR3
-files still use SHA-256. Legacy PUTs require signed `Content-MD5` and content
-length. Commit streams and hashes the stored bytes before consuming the intent;
-it does not treat ETag or user metadata as a checksum. Download presigning stays
-metadata-only; legacy downloads are verified by the receiving client.
-The host's workspace upload policy applies to both algorithms, up to 1 GiB.
+Legacy `md5:<32 hex>` identities (and bare/uppercase forms) remain accepted when
+resolving existing files, commit retries, and downloads, so their references
+continue to work. `presignUpload` rejects MD5 before reserving quota or issuing a
+browser-replayable PUT. Restore an existing object and marker with trusted backup
+tooling, or compute a SHA-256 identity before requesting a new application upload.
+Commit still streams and hashes legacy bytes for in-flight compatibility; it does
+not treat ETag or user metadata as a checksum. Download presigning stays
+metadata-only, and legacy downloads are verified by the receiving client.
 
 ## Storage usage
 
@@ -298,7 +299,7 @@ To repeat it against your chosen host, configure `OR3_STORAGE_S3_*` for an exist
 OR3_S3_INTEGRATION_TESTS=true bun run test src/runtime/server/storage/__tests__/minio.integration.test.ts --reporter=dot --reporter=json --outputFile=/tmp/or3-s3-integration.json
 ```
 
-The live suite also covers legacy MD5 originals, verified download proofs, and rejection of corrupted legacy bytes. Each case uses a unique workspace key and removes its own blobs/markers in `finally`.
+The live suite covers verified download proofs and checksum rejection. Each case uses a unique workspace key and removes its own blobs/markers in `finally`; unit coverage retains legacy MD5 commit and download compatibility while asserting that MD5 upload presigning is rejected.
 
 The same opt-in run includes host qualification cases that any MinIO or Hippius
 run must pass before the host is used:
@@ -324,7 +325,7 @@ both. The test credential needs CORS configuration and object cleanup permission
 | Startup: `Missing OR3_STORAGE_S3_REGION.` / `BUCKET` / `ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` | A required env var is not set | Set the missing variable and restart |
 | Startup: `OR3_STORAGE_S3_ENDPOINT must use HTTPS unless OR3_STORAGE_S3_ALLOW_INSECURE_HTTP=true` | Plain-HTTP endpoint for local dev | Set `OR3_STORAGE_S3_ALLOW_INSECURE_HTTP=true` for local MinIO only |
 | Startup: `OR3_STORAGE_S3_URL_TTL_SECONDS must be between 1 and 3600` | TTL outside the allowed range or not an integer | Set the TTL to an integer from 1 to 3600 |
-| Browser PUT fails with a CORS error | Bucket CORS does not allow the origin/headers | Add `GET`, `PUT`, `HEAD`, `Content-Type`, `Content-MD5`, and `x-amz-*` headers, and expose `ETag` and `Content-Length` (see Bucket CORS) |
+| Browser PUT fails with a CORS error | Bucket CORS does not allow the origin/headers | Add `GET`, `PUT`, `HEAD`, `Content-Type`, and `x-amz-*` headers, and expose `ETag` and `Content-Length` (see Bucket CORS) |
 | Commit: `Uploaded file not found` (404) | Nothing was uploaded, often because the browser PUT was blocked | Check bucket CORS and that the client sent the returned headers |
 | Commit: `Uploaded object checksum mismatch` / `size mismatch` / `content-type mismatch` (400) | Bytes, size, or MIME changed between presign and PUT | Re-upload using the exact size and type from presign; the stored object is preserved |
 | Commit: `Upload intent expired` (410) | Commit happened after the upload URL expired | Presign again and upload before the TTL passes |
