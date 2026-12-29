@@ -4,6 +4,10 @@ S3-compatible storage provider for [OR3 Chat](https://github.com/or3-chat/or3-ch
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
+## 0.0.23 release notes
+
+Chat attachment reads accept bare and prefixed SHA-256 digests in either case. The storage ID must still match the canonical workspace key and the object must have a commit marker.
+
 ## What It Provides
 
 - Registers a server-side `StorageGatewayAdapter` with ID `s3`.
