@@ -4,7 +4,7 @@ import type { H3Event } from 'h3';
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, type S3Client } from '@aws-sdk/client-s3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { S3StorageGatewayAdapter, createS3StorageGatewayAdapter } from '../s3-storage-gateway-adapter';
-import { destroyPooledS3Clients } from '../s3-client';
+import { createHardenedS3Client, destroyPooledS3Clients } from '../s3-client';
 
 const HASH = `sha256:${'a'.repeat(64)}`;
 const CHECKSUM = Buffer.from('a'.repeat(64), 'hex').toString('base64');
@@ -132,22 +132,6 @@ describe('presignDownload verification', () => {
 });
 
 describe('presignUpload input validation', () => {
-    it.each([
-        `md5:${'a'.repeat(32)}`,
-        `MD5:${'A'.repeat(32)}`,
-        'A'.repeat(32),
-        `  md5:${'b'.repeat(32)}  `,
-    ])('rejects legacy MD5 identity %s before reserving or signing', async (hash) => {
-        const reserveUploadIntent = vi.fn();
-        const send: Send = vi.fn();
-        await expect(adapter(send, { getSyncGateway: () => ({ reserveUploadIntent, consumeUploadIntent: vi.fn() }) })
-            .presignUpload({} as H3Event, { workspaceId: 'ws1', hash, mimeType: 'image/png', sizeBytes: 3 }))
-            .rejects.toMatchObject({ statusCode: 400, statusMessage: 'Presigned uploads require SHA-256' });
-        expect(reserveUploadIntent).not.toHaveBeenCalled();
-        expect(send).not.toHaveBeenCalled();
-        expect(signedUrlMock).not.toHaveBeenCalled();
-    });
-
     it.each(['', '   ', 'image/png\r\nx-amz-acl: public-read', 'image/\u0000png', `image/${'x'.repeat(250)}`, 'image/pñg'])(
         'rejects MIME %j before reserving quota', async (mimeType) => {
             const reserveUploadIntent = vi.fn();
@@ -158,6 +142,25 @@ describe('presignUpload input validation', () => {
             expect(reserveUploadIntent).not.toHaveBeenCalled();
             expect(signedUrlMock).not.toHaveBeenCalled();
         });
+
+    // A same-length MD5 collision sent to a replayed or second URL would swap
+    // committed bytes. Restores still need MD5, so its PUT may only create.
+    it.each([`md5:${'a'.repeat(32)}`, `MD5:${'A'.repeat(32)}`, 'A'.repeat(32)])(
+        'signs legacy upload %s as create-only', async (hash) => {
+            const actual = await vi.importActual<typeof import('@aws-sdk/s3-request-presigner')>('@aws-sdk/s3-request-presigner');
+            signedUrlMock.mockImplementationOnce((async (_client: unknown, ...rest: [never, never]) => actual.getSignedUrl(
+                createHardenedS3Client(config) as never, ...rest)) as never);
+            const result = await adapter(vi.fn()).presignUpload({} as H3Event, { workspaceId: 'ws1', hash, mimeType: 'image/png', sizeBytes: 3 });
+            expect(result.storageId).toBe(`ws1/md5:${'a'.repeat(32)}`);
+            expect(result.headers).toMatchObject({ 'If-None-Match': '*', 'Content-MD5': expect.any(String) });
+            expect(new URL(result.url).searchParams.get('X-Amz-SignedHeaders')!.split(';'))
+                .toEqual(expect.arrayContaining(['content-length', 'content-md5', 'if-none-match']));
+        });
+
+    it('keeps SHA-256 uploads replayable', async () => {
+        const result = await adapter(vi.fn()).presignUpload({} as H3Event, { workspaceId: 'ws1', hash: HASH, mimeType: 'image/png', sizeBytes: 3 });
+        expect(result.headers).not.toHaveProperty('If-None-Match');
+    });
 
     it('rejects an overlong workspace before any work', async () => {
         await expect(adapter(vi.fn()).presignUpload({} as H3Event, {

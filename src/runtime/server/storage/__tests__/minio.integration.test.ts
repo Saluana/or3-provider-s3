@@ -53,6 +53,8 @@ describeMinioIntegration('minio integration (opt-in)', () => {
         { mimeType: 'image/png', kind: 'image' as const, content: 'or3-s3-image', disposition: 'inline', hashForm: 'uppercase' },
         { mimeType: 'application/pdf', kind: 'pdf' as const, content: 'or3-s3-pdf', disposition: 'inline', hashForm: 'bare' },
         { mimeType: 'text/plain', kind: 'file' as const, content: '', disposition: 'attachment', hashForm: 'canonical' },
+        { mimeType: 'text/plain', kind: 'file' as const, content: 'legacy backup original', disposition: 'attachment', hashForm: 'md5' },
+        { mimeType: 'text/plain', kind: 'file' as const, content: '', disposition: 'attachment', hashForm: 'md5' },
         { mimeType: 'application/octet-stream', kind: 'file' as const, content: '', disposition: 'attachment', hashForm: 'large' },
     ])('presign → PUT → commit → canonical GET for $mimeType ($hashForm hash)', async ({ mimeType, kind, content, disposition, hashForm }) => {
         const endpoint = maybeEnv('OR3_STORAGE_S3_ENDPOINT');
@@ -135,7 +137,8 @@ describeMinioIntegration('minio integration (opt-in)', () => {
             finally { await adapter.templateMedia.remove(id); }
             await expect(adapter.templateMedia.read(id)).rejects.toThrow();
         }
-        const canonicalHash = sha256HashOf(bytes);
+        const canonicalHash = hashForm === 'md5'
+            ? `md5:${createHash('md5').update(bytes).digest('hex')}` : sha256HashOf(bytes);
         const hash = hashForm === 'uppercase' ? canonicalHash.toUpperCase()
             : hashForm === 'bare' ? canonicalHash.slice('sha256:'.length) : canonicalHash;
         const workspaceId = `ws_s3_test_${crypto.randomUUID().replaceAll('-', '')}`;
@@ -176,6 +179,17 @@ describeMinioIntegration('minio integration (opt-in)', () => {
                 name: 'integration',
                 kind,
             };
+            if (hashForm === 'md5' && bytes.byteLength) {
+                // Legacy verification must hash bytes, not trust ETag or mutable metadata.
+                const write = (Body: Uint8Array) => client.send(new PutObjectCommand({
+                    Bucket: bucket, Key: presignUp.storageId, Body, ContentType: mimeType,
+                    Metadata: { 'or3-hash': canonicalHash, 'or3-workspace': workspaceId,
+                        'or3-intent': presignUp.intentId!, 'or3-intent-expires': String(presignUp.expiresAt) },
+                }));
+                await write(new Uint8Array(bytes.byteLength));
+                await expect(adapter.commit({} as H3Event, commitInput)).rejects.toMatchObject({ statusCode: 400 });
+                await write(bytes);
+            }
             if (kind === 'image') {
                 // An expired active reservation cannot publish a marker.
                 now = presignUp.expiresAt! + 1;
@@ -226,6 +240,18 @@ describeMinioIntegration('minio integration (opt-in)', () => {
                 adapter.commit({} as H3Event, commitInput),
             ]);
             now = Date.now();
+            if (hashForm === 'md5') {
+                // Neither a replayed nor a fresh URL may replace committed MD5 bytes.
+                const fresh = await adapter.presignUpload({} as H3Event, {
+                    workspaceId, hash, mimeType, sizeBytes: bytes.byteLength,
+                });
+                for (const grant of [presignUp, fresh]) {
+                    expect((await fetch(grant.url, { method: 'PUT', headers: grant.headers, body: bytes })).status).toBe(412);
+                }
+                // Dropping the condition breaks the signature instead of bypassing it.
+                const { 'If-None-Match': _condition, ...unconditional } = fresh.headers!;
+                expect((await fetch(fresh.url, { method: 'PUT', headers: unconditional, body: bytes })).ok).toBe(false);
+            }
             // A bad commit payload must never erase an existing committed object.
             await expect(adapter.commit({} as H3Event, { ...commitInput, size_bytes: bytes.byteLength + 1 }))
                 .rejects.toMatchObject({ statusCode: 400 });
@@ -242,7 +268,8 @@ describeMinioIntegration('minio integration (opt-in)', () => {
                 filename: 'integration',
                 verifyContent: true,
             });
-            expect(presignDown.verifiedContent).toEqual({ hash: canonicalHash, sizeBytes: bytes.byteLength });
+            expect(presignDown.verifiedContent).toEqual(hashForm === 'md5'
+                ? undefined : { hash: canonicalHash, sizeBytes: bytes.byteLength });
 
             const getRes = await fetch(presignDown.url, {
                 method: presignDown.method ?? 'GET',

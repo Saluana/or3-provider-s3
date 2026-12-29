@@ -428,12 +428,7 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         }
         const mimeType = assertUploadMimeType(input.mimeType);
         const hash = requireS3Hash(input.hash);
-        // MD5 is retained only for resolving existing legacy objects. A
-        // browser-replayable PUT for an MD5 identity could replace committed
-        // bytes with a same-length collision while leaving its marker valid.
-        if (!hash.startsWith('sha256:')) {
-            throw createError({ statusCode: 400, statusMessage: 'Presigned uploads require SHA-256' });
-        }
+        const legacy = hash.startsWith('md5:');
         const key = buildS3ObjectKey({
             keyPrefix: this.cfg.keyPrefix,
             workspaceId: input.workspaceId,
@@ -469,7 +464,11 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             Key: key,
             ContentType: mimeType,
             ContentLength: input.sizeBytes,
-            ChecksumSHA256: hashToBase64Checksum(hash),
+            // MD5 does not bind the bytes: a replayed or second URL could swap a
+            // same-length collision under a committed marker. Backup restores
+            // still need these identities, so their PUT may only create the key.
+            ...(legacy ? { ContentMD5: hashToBase64Checksum(hash), IfNoneMatch: '*' }
+                : { ChecksumSHA256: hashToBase64Checksum(hash) }),
             Metadata: {
                 'or3-hash': hash,
                 'or3-workspace': input.workspaceId,
@@ -496,7 +495,8 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         const headers: Record<string, string> = {
             'Content-Type': mimeType,
             'Content-Length': String(input.sizeBytes),
-            'x-amz-checksum-sha256': hashToBase64Checksum(hash),
+            ...(legacy ? { 'Content-MD5': hashToBase64Checksum(hash), 'If-None-Match': '*' }
+                : { 'x-amz-checksum-sha256': hashToBase64Checksum(hash) }),
         };
 
         return {
