@@ -21,6 +21,8 @@ import {
     hashPrefix,
     logS3Diagnostic,
     pooledS3ClientCount,
+    S3_ERROR_RESPONSE_MAX_BYTES,
+    S3_XML_RESPONSE_MAX_BYTES,
     s3ClientFingerprint,
     type S3TransportConfig,
 } from '../s3-client';
@@ -173,7 +175,7 @@ describe('hardened transport over loopback', () => {
 // Failure: Smithy clears its request timeout when headers arrive, and the SDK
 // parses XML bodies (errors, listings) inside send(). A host that stalls such a
 // body held the socket and the caller for over a minute.
-describe('response body idle watchdog', () => {
+describe('response body resource guards', () => {
     const XML = { 'content-type': 'application/xml', 'content-length': '500' };
     let server: Server;
     let requests: string[];
@@ -218,6 +220,79 @@ describe('response body idle watchdog', () => {
             process.off('unhandledRejection', record);
         }
     }
+
+    it.each([
+        ['a successful listing', 200, S3_XML_RESPONSE_MAX_BYTES,
+            () => new ListObjectsV2Command({ Bucket: 'bucket', Prefix: 'ws1/' })],
+        ['an error document', 503, S3_ERROR_RESPONSE_MAX_BYTES,
+            () => new GetObjectCommand({ Bucket: 'bucket', Key: 'k' })],
+    ])('rejects an oversized declared body for %s before reading it', async (_label, status, limit, command) => {
+        respond = (_req, res) => {
+            res.writeHead(status, { 'content-type': 'application/xml', 'content-length': String(limit + 1) });
+            res.flushHeaders();
+        };
+        const error = await transport({ maxAttempts: 1 }).send(command() as never).then(() => undefined, (value: unknown) => value);
+        expect(error).toMatchObject({ name: 'S3ResponseLimitError', code: 'ERR_S3_RESPONSE_TOO_LARGE' });
+        await vi.waitFor(async () => { expect(await connections()).toBe(0); });
+    });
+
+    it('rejects a fast chunked listing once raw bytes cross the limit', async () => {
+        respond = (_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/xml' });
+            res.end(`<ListBucketResult><Name>${'a'.repeat(S3_XML_RESPONSE_MAX_BYTES)}</Name></ListBucketResult>`);
+        };
+        const error = await transport({ maxAttempts: 1 }).send(
+            new ListObjectsV2Command({ Bucket: 'bucket', Prefix: 'ws1/' }),
+        ).then(() => undefined, (value: unknown) => value);
+        expect(error).toMatchObject({ name: 'S3ResponseLimitError', code: 'ERR_S3_RESPONSE_TOO_LARGE' });
+        await vi.waitFor(async () => { expect(await connections()).toBe(0); });
+    });
+
+    it('accepts a maximum-size listing with worst-case XML escaping', async () => {
+        const contents = Array.from({ length: 1000 }, (_, index) => {
+            const encodedKey = '&amp;'.repeat(1020) + String(index).padStart(4, '0');
+            return `<Contents><Key>${encodedKey}</Key><Size>1</Size></Contents>`;
+        }).join('');
+        const xml = `<ListBucketResult><Name>bucket</Name><KeyCount>1000</KeyCount><MaxKeys>1000</MaxKeys>`
+            + `<IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`;
+        respond = (_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/xml', 'content-length': String(Buffer.byteLength(xml)) }).end(xml);
+        };
+        const result = await transport({ maxAttempts: 1 }).send(
+            new ListObjectsV2Command({ Bucket: 'bucket', Prefix: 'ws1/', MaxKeys: 1000 }),
+        );
+        expect(result.Contents).toHaveLength(1000);
+        expect(result.Contents?.at(-1)?.Key).toHaveLength(1024);
+    });
+
+    it('preserves large object metadata in successful HEAD responses', async () => {
+        const objectBytes = S3_XML_RESPONSE_MAX_BYTES + 1;
+        respond = (_req, res) => {
+            res.writeHead(200, { 'content-length': String(objectBytes), etag: '"large"' }).end();
+        };
+        const result = await transport({ maxAttempts: 1 }).send(
+            new HeadObjectCommand({ Bucket: 'bucket', Key: 'large' }),
+        );
+        expect(result.ContentLength).toBe(objectBytes);
+        expect(result.ETag).toBe('"large"');
+    });
+
+    it('aborts a continuously active error body at the whole-operation deadline', async () => {
+        respond = (_req, res) => {
+            res.writeHead(503, { 'content-type': 'application/xml' });
+            res.write('<Error><Code>SlowDown');
+            const timer = setInterval(() => res.write('x'), 25);
+            res.once('close', () => clearInterval(timer));
+        };
+        const started = Date.now();
+        const error = await withoutStrayErrors(() => transport({
+            requestTimeoutMs: 100, operationTimeoutMs: 350, maxAttempts: 1,
+        }).send(new GetObjectCommand({ Bucket: 'bucket', Key: 'k' })).then(() => undefined, (value: unknown) => value));
+        expect(error).toBeInstanceOf(Error);
+        expect(Date.now() - started).toBeLessThan(2_000);
+        expect(requests).toHaveLength(1);
+        await vi.waitFor(async () => { expect(await connections()).toBe(0); });
+    });
 
     it.each([
         ['a 503 XML error on GetObject', 503, () => new GetObjectCommand({ Bucket: 'bucket', Key: 'k' })],
