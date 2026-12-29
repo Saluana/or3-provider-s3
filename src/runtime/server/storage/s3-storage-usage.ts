@@ -85,6 +85,10 @@ export async function observeS3StorageUsage(
     const [active, retained, reserved] = await Promise.all([
         canonical('live_metadata'), canonical('retained_metadata'), canonical('active_reservations'),
     ]);
+    // A delete or restore can straddle the queries, even when the listing
+    // stops before the affected key. Neither metadata total is then reliable.
+    const overlap = Array.from(active.hashes.keys()).some(hash => retained.hashes.has(hash));
+    if (overlap) warnings.add('canonical_metadata_overlap');
     const categories = {
         activeBlobs: { files: 0, apparentBytes: 0 } as Category,
         retainedDeletedBlobs: { files: 0, apparentBytes: 0 } as Category,
@@ -118,9 +122,8 @@ export async function observeS3StorageUsage(
                 const hashMatch = /^(?:sha256:[a-f0-9]{64}|md5:[a-f0-9]{32})$/.test(name);
                 let category = categories.unclassifiedFiles;
                 if (/^(?:sha256:[a-f0-9]{64}|md5:[a-f0-9]{32})\.meta\.json$/.test(name)) category = categories.sidecars;
-                else if (hashMatch && active.complete && retained.complete) {
-                    if (active.hashes.has(name) && retained.hashes.has(name)) warnings.add('canonical_metadata_overlap');
-                    else if (active.hashes.get(name)) category = categories.activeBlobs;
+                else if (hashMatch && active.complete && retained.complete && !(active.hashes.has(name) && retained.hashes.has(name))) {
+                    if (active.hashes.get(name)) category = categories.activeBlobs;
                     else if (retained.hashes.get(name)) category = categories.retainedDeletedBlobs;
                 }
                 category.files++;
@@ -136,8 +139,8 @@ export async function observeS3StorageUsage(
     } catch { warnings.add('object_listing_unavailable_or_malformed'); }
     return {
         startedAt, completedAt: new Date().toISOString(), consistency: 'non_atomic_observation',
-        canonical: { activeMetadataBytes: active.bytes, retainedDeletedMetadataBytes: retained.bytes, reservedUploadBytes: reserved.bytes,
-            complete: { activeMetadata: active.complete, retainedDeletedMetadata: retained.complete, reservedUploads: reserved.complete } },
+        canonical: { activeMetadataBytes: overlap ? null : active.bytes, retainedDeletedMetadataBytes: overlap ? null : retained.bytes, reservedUploadBytes: reserved.bytes,
+            complete: { activeMetadata: active.complete && !overlap, retainedDeletedMetadata: retained.complete && !overlap, reservedUploads: reserved.complete } },
         objectStore, warnings: [...warnings],
         // ListObjectsV2 sees current objects, not billed capacity, old versions,
         // incomplete multipart uploads or the host's physical allocation.
