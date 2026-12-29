@@ -4,9 +4,11 @@ S3-compatible storage provider for [OR3 Chat](https://github.com/or3-chat/or3-ch
 
 Requires **Node.js 24.22.1 or newer on the 24.x line**, matching OR3 Chat. Development and CI pin **24.24.0** in `.node-version`.
 
-## 0.0.23 release notes
+## 0.0.24 release notes
 
-Chat attachment reads accept bare and prefixed SHA-256 digests in either case. The storage ID must still match the canonical workspace key and the object must have a commit marker.
+**Allow `If-None-Match` in the bucket's CORS rule before upgrading**, or restoring a backup with legacy MD5 files fails. Those uploads can now create an object but never replace one.
+
+Requests other than streamed transfers have 30 seconds in total across retries, and responses parsed in memory are capped at 8 MiB (error bodies at 1 MiB). Streamed downloads are not capped.
 
 ## What It Provides
 
