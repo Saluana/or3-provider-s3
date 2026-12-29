@@ -181,13 +181,14 @@ describeMinioIntegration('minio integration (opt-in)', () => {
             };
             if (hashForm === 'md5' && bytes.byteLength) {
                 // Legacy verification must hash bytes, not trust ETag or mutable metadata.
-                await client.send(new PutObjectCommand({
-                    Bucket: bucket, Key: presignUp.storageId, Body: new Uint8Array(bytes.byteLength), ContentType: mimeType,
+                const write = (Body: Uint8Array) => client.send(new PutObjectCommand({
+                    Bucket: bucket, Key: presignUp.storageId, Body, ContentType: mimeType,
                     Metadata: { 'or3-hash': canonicalHash, 'or3-workspace': workspaceId,
                         'or3-intent': presignUp.intentId!, 'or3-intent-expires': String(presignUp.expiresAt) },
                 }));
+                await write(new Uint8Array(bytes.byteLength));
                 await expect(adapter.commit({} as H3Event, commitInput)).rejects.toMatchObject({ statusCode: 400 });
-                expect((await fetch(presignUp.url, { method: 'PUT', headers: presignUp.headers, body: bytes })).ok).toBe(true);
+                await write(bytes);
             }
             if (kind === 'image') {
                 // An expired active reservation cannot publish a marker.
@@ -239,6 +240,18 @@ describeMinioIntegration('minio integration (opt-in)', () => {
                 adapter.commit({} as H3Event, commitInput),
             ]);
             now = Date.now();
+            if (hashForm === 'md5') {
+                // Neither a replayed nor a fresh URL may replace committed MD5 bytes.
+                const fresh = await adapter.presignUpload({} as H3Event, {
+                    workspaceId, hash, mimeType, sizeBytes: bytes.byteLength,
+                });
+                for (const grant of [presignUp, fresh]) {
+                    expect((await fetch(grant.url, { method: 'PUT', headers: grant.headers, body: bytes })).status).toBe(412);
+                }
+                // Dropping the condition breaks the signature instead of bypassing it.
+                const { 'If-None-Match': _condition, ...unconditional } = fresh.headers!;
+                expect((await fetch(fresh.url, { method: 'PUT', headers: unconditional, body: bytes })).ok).toBe(false);
+            }
             // A bad commit payload must never erase an existing committed object.
             await expect(adapter.commit({} as H3Event, { ...commitInput, size_bytes: bytes.byteLength + 1 }))
                 .rejects.toMatchObject({ statusCode: 400 });

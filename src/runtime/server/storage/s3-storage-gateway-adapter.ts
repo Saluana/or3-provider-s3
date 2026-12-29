@@ -464,7 +464,11 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
             Key: key,
             ContentType: mimeType,
             ContentLength: input.sizeBytes,
-            ...(legacy ? { ContentMD5: hashToBase64Checksum(hash) } : { ChecksumSHA256: hashToBase64Checksum(hash) }),
+            // MD5 does not bind the bytes: a replayed or second URL could swap a
+            // same-length collision under a committed marker. Backup restores
+            // still need these identities, so their PUT may only create the key.
+            ...(legacy ? { ContentMD5: hashToBase64Checksum(hash), IfNoneMatch: '*' }
+                : { ChecksumSHA256: hashToBase64Checksum(hash) }),
             Metadata: {
                 'or3-hash': hash,
                 'or3-workspace': input.workspaceId,
@@ -491,7 +495,8 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         const headers: Record<string, string> = {
             'Content-Type': mimeType,
             'Content-Length': String(input.sizeBytes),
-            [legacy ? 'Content-MD5' : 'x-amz-checksum-sha256']: hashToBase64Checksum(hash),
+            ...(legacy ? { 'Content-MD5': hashToBase64Checksum(hash), 'If-None-Match': '*' }
+                : { 'x-amz-checksum-sha256': hashToBase64Checksum(hash) }),
         };
 
         return {
