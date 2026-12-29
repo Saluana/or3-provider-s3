@@ -511,8 +511,9 @@ export class S3StorageGatewayAdapter implements StorageGatewayAdapter {
         const session = await resolveSessionContext(event);
         if (!session.authenticated || !session.user?.id) throw createError({ statusCode: 401, statusMessage: 'Unauthorized' });
         requireCan(session, 'workspace.read', { kind: 'workspace', id: input.workspaceId });
-        const key = buildS3ObjectKey({ ...input, keyPrefix: this.cfg.keyPrefix });
-        if (!/^sha256:[a-f0-9]{64}$/.test(input.hash) || input.storageId !== key) {
+        const hash = requireS3Hash(input.hash);
+        const key = buildS3ObjectKey({ ...input, hash, keyPrefix: this.cfg.keyPrefix });
+        if (!hash.startsWith('sha256:') || input.storageId !== key) {
             throw createError({ statusCode: 404, statusMessage: 'File not found' });
         }
         const Bucket = this.cfg.bucket;
