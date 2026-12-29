@@ -103,7 +103,12 @@ Notes:
   capped at 30 seconds overall) and template media reads. Template uploads
   allow 15–60 seconds, scaled by size. Commit-marker writes and reads and each
   usage-listing page are also capped at 20 seconds across all attempts, which
-  bounds them even on an injected client without timeouts.
+  bounds them even on an injected client without timeouts. Every other operation
+  has 30 seconds in total across its attempts; a template upload that allows
+  longer has its own allowance as the total.
+- **Response limits.** Responses the SDK parses in memory are capped at 8 MiB,
+  and error bodies at 1 MiB. Larger ones fail with `S3ResponseLimitError` and
+  close the socket. Streamed object downloads are not affected by these caps.
 - **Body watchdogs.** The SDK stops timing a request when headers arrive, so a
   host that stalls mid-body would otherwise hang the read. The SDK also parses
   XML bodies (error responses, listings) inside `send()`, out of reach of a
