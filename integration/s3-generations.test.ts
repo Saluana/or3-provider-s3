@@ -4,10 +4,11 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
-import { S3Client, CreateBucketCommand, PutBucketVersioningCommand, ListObjectVersionsCommand, DeleteObjectCommand, DeleteBucketCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { CreateBucketCommand, PutBucketVersioningCommand, ListObjectVersionsCommand, DeleteObjectCommand, DeleteBucketCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { _resetForTest, destroySqliteDb, getRawDb, initializeSqliteDb } from '#sqlite-runtime/server/db/kysely';
 import { runMigrations } from '#sqlite-runtime/server/db/migrate';
 import { SqliteExternalStorageGenerationUploadCoordinator } from '#sqlite-runtime/server/storage/sqlite-generation-upload-coordinator';
+import { createHardenedS3Client } from '../src/runtime/server/storage/s3-client';
 import { S3GenerationStore, type S3GenerationSpec } from '../src/runtime/server/storage/s3-generations';
 import { createS3GenerationGateway } from '../src/runtime/server/storage/s3-generation-gateway';
 import { createApp, eventHandler, readBody, getHeader, toWebHandler, type H3Event } from 'h3';
@@ -24,9 +25,9 @@ vi.mock('~~/server/auth/session', () => ({ resolveSessionContext: async (event: 
 const envPath = process.env.OR3_GENERATION_TEST_ENV;
 if (!envPath) throw new Error('Set OR3_GENERATION_TEST_ENV to a private S3 environment file.');
 const env = parseEnv(await readFile(resolve(envPath), 'utf8'));
-const client = new S3Client({ endpoint: env.OR3_STORAGE_S3_ENDPOINT, region: env.OR3_STORAGE_S3_REGION || 'us-east-1', forcePathStyle: true,
-    requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED', maxAttempts: 1,
-    credentials: { accessKeyId: env.OR3_STORAGE_S3_ACCESS_KEY_ID!, secretAccessKey: env.OR3_STORAGE_S3_SECRET_ACCESS_KEY! } });
+// The shipped transport: its limits and its retry of a dropped idle connection apply here too.
+const client = createHardenedS3Client({ endpoint: env.OR3_STORAGE_S3_ENDPOINT, region: env.OR3_STORAGE_S3_REGION || 'us-east-1', forcePathStyle: true,
+    accessKeyId: env.OR3_STORAGE_S3_ACCESS_KEY_ID!, secretAccessKey: env.OR3_STORAGE_S3_SECRET_ACCESS_KEY! });
 const bucket = `or3-generation-paired-${randomUUID().replaceAll('-', '')}`;
 let created = false;
 let directory: string;

@@ -20,6 +20,10 @@ export interface S3TransportConfig {
      * It also bounds each gap between response-body chunks; error bodies use
      * at most 5 s. */
     requestTimeoutMs?: number;
+    /** Whole `client.send()` deadline across all SDK attempts. Default and
+     * maximum configured value 30 s; a longer per-call request timeout raises
+     * the deadline for an intentional upload. */
+    operationTimeoutMs?: number;
     /** SDK attempts per operation, including the first. Default 3. */
     maxAttempts?: number;
 }
@@ -28,9 +32,16 @@ export const S3_CONNECTION_TIMEOUT_MS = 2_000;
 export const S3_REQUEST_TIMEOUT_MS = 5_000;
 /** Time to first byte for calls that send or return object bytes. */
 export const S3_BODY_REQUEST_TIMEOUT_MS = 15_000;
+/** Whole-operation bound for SDK calls that do not supply a shorter signal. */
+export const S3_OPERATION_TIMEOUT_MS = 30_000;
 /** Longest wait for the next chunk of an error (status >= 400) body. These are
  * small XML documents the SDK parses inside `send()`. */
 export const S3_ERROR_BODY_IDLE_TIMEOUT_MS = 5_000;
+/** S3 error documents are small; this leaves ample room for compatible peers. */
+export const S3_ERROR_RESPONSE_MAX_BYTES = 1024 * 1024;
+/** A legal 1,000-key page with 1,024-byte, XML-escaped keys remains below this
+ * raw limit, while an endpoint cannot make the SDK collect arbitrary XML. */
+export const S3_XML_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
 export const S3_MAX_ATTEMPTS = 3;
 const AGENT_OPTIONS = { keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 256, maxFreeSockets: 64 } as const;
 const MAX_POOLED_CLIENTS = 8;
@@ -46,13 +57,19 @@ function resolved(config: S3TransportConfig) {
         forcePathStyle: config.forcePathStyle === true,
         connectionTimeoutMs: config.connectionTimeoutMs ?? S3_CONNECTION_TIMEOUT_MS,
         requestTimeoutMs: config.requestTimeoutMs ?? S3_REQUEST_TIMEOUT_MS,
+        operationTimeoutMs: typeof config.operationTimeoutMs === 'number' && Number.isFinite(config.operationTimeoutMs) && config.operationTimeoutMs > 0
+            ? Math.min(config.operationTimeoutMs, S3_OPERATION_TIMEOUT_MS) : S3_OPERATION_TIMEOUT_MS,
         maxAttempts: config.maxAttempts ?? S3_MAX_ATTEMPTS,
     };
 }
 
 type HandlerOptions = { requestTimeout?: number } | undefined;
-type HandlerResult = { response?: { statusCode?: number; body?: unknown } };
+type HandlerRequest = { method?: unknown; query?: Record<string, unknown> };
+type HandlerResult = { response?: { statusCode?: number; headers?: Record<string, string>; body?: unknown } };
 type Handle = (request: unknown, options?: HandlerOptions) => Promise<HandlerResult>;
+type SendOptions = { abortSignal?: AbortSignal; requestTimeout?: number; [key: string]: unknown };
+type SendCallback = (...args: unknown[]) => void;
+type Send = (command: unknown, optionsOrCallback?: SendOptions | SendCallback, callback?: SendCallback) => unknown;
 type ReadableInternals = Readable & {
     _read(size: number): void;
     _readableState?: { ended?: boolean };
@@ -61,6 +78,58 @@ type ReadableInternals = Readable & {
 
 const ignoreError = () => {};
 
+function operationDeadlineMs(defaultMs: number, requestTimeoutMs: unknown): number {
+    return typeof requestTimeoutMs === 'number' && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > defaultMs
+        ? requestTimeoutMs : defaultMs;
+}
+
+/** Gives every SDK operation one wall-clock budget across retries. Caller
+ * signals remain authoritative through a combined signal. The timer ends when
+ * `send()` settles, so successful streamed GetObject bodies retain their
+ * caller-owned size and streaming policies. */
+function guardOperationDeadline(client: S3Client, defaultMs: number): void {
+    const send = client.send.bind(client) as Send;
+    (client as unknown as { send: Send }).send = (command, optionsOrCallback, callback) => {
+        const suppliedCallback = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
+        const options = typeof optionsOrCallback === 'object' && optionsOrCallback !== null ? optionsOrCallback : {};
+        const deadlineMs = operationDeadlineMs(defaultMs, options.requestTimeout);
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            controller.abort(Object.assign(new Error(`S3 operation exceeded ${deadlineMs} ms`), {
+                name: 'TimeoutError', code: 'ETIMEDOUT',
+            }));
+        }, deadlineMs);
+        timer.unref?.();
+        const abortSignal = options.abortSignal
+            ? AbortSignal.any([options.abortSignal, controller.signal])
+            : controller.signal;
+        const guardedOptions = { ...options, abortSignal };
+        if (suppliedCallback) {
+            try {
+                return send(command, guardedOptions, (...args) => {
+                    clearTimeout(timer);
+                    suppliedCallback(...args);
+                });
+            } catch (error) {
+                clearTimeout(timer);
+                throw error;
+            }
+        }
+        let result: unknown;
+        try {
+            result = send(command, guardedOptions);
+        } catch (error) {
+            clearTimeout(timer);
+            throw error;
+        }
+        if (!result || typeof (result as Promise<unknown>).finally !== 'function') {
+            clearTimeout(timer);
+            return result;
+        }
+        return (result as Promise<unknown>).finally(() => clearTimeout(timer));
+    };
+}
+
 function bodyIdleTimeoutMs(statusCode: number | undefined, requestTimeoutMs: number | undefined): number | undefined {
     const base = typeof requestTimeoutMs === 'number' && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0
         ? requestTimeoutMs : undefined;
@@ -68,22 +137,79 @@ function bodyIdleTimeoutMs(statusCode: number | undefined, requestTimeoutMs: num
     return base;
 }
 
+function responseBodyMaxBytes(request: unknown, statusCode: number | undefined): number | undefined {
+    if (statusCode === undefined || statusCode < 200 || statusCode >= 300) return S3_ERROR_RESPONSE_MAX_BYTES;
+    const value = request as HandlerRequest | null | undefined;
+    const method = typeof value?.method === 'string' ? value.method.toUpperCase() : '';
+    // Successful HEAD content-length describes the object, not a response body.
+    if (method === 'HEAD') return undefined;
+    if (method !== 'GET') return S3_XML_RESPONSE_MAX_BYTES;
+    const query = value?.query;
+    // These are the successful GET operations used here whose bodies the SDK
+    // deserializes. Other successful GETs return object bytes to bounded callers.
+    if (query && (Object.hasOwn(query, 'list-type') || Object.hasOwn(query, 'versioning'))) {
+        return S3_XML_RESPONSE_MAX_BYTES;
+    }
+    return undefined;
+}
+
+function declaredContentLength(headers: Record<string, string> | undefined): number | undefined {
+    if (!headers) return undefined;
+    const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === 'content-length');
+    const value = entry?.[1]?.trim();
+    if (!value || !/^\d+$/.test(value)) return undefined;
+    return Number(value);
+}
+
+function chunkByteLength(chunk: unknown, encoding: unknown): number {
+    if (typeof chunk === 'string') {
+        return Buffer.byteLength(chunk, typeof encoding === 'string' && Buffer.isEncoding(encoding) ? encoding : 'utf8');
+    }
+    if (ArrayBuffer.isView(chunk)) return chunk.byteLength;
+    if (chunk instanceof ArrayBuffer) return chunk.byteLength;
+    return 0;
+}
+
+function responseLimitError(maxBytes: number): Error {
+    return Object.assign(new Error(`S3 response body exceeds ${maxBytes} bytes`), {
+        name: 'S3ResponseLimitError', code: 'ERR_S3_RESPONSE_TOO_LARGE',
+    });
+}
+
 /** Destroys a response body whose host stops sending while there is room to
  * receive. The timer runs from a read request (`_read`, or headers arriving
  * with buffer space) until the next `push`, so a slow reader applying backpressure never
  * counts as a stall. No 'data' listener is added: that would switch the body
  * into flowing mode and drop bytes before the SDK or the caller reads them.
- * The error is the SDK's own retryable shape (`TimeoutError`, `ETIMEDOUT`). */
-function watchResponseBody(body: Readable, idleMs: number): void {
+ * Idle errors use the SDK's retryable shape (`TimeoutError`, `ETIMEDOUT`). */
+function guardResponseBody(
+    body: Readable,
+    idleMs: number | undefined,
+    maxBytes: number | undefined,
+    headers: Record<string, string> | undefined,
+): void {
     const stream = body as ReadableInternals;
-    if (stream.destroyed || stream.complete === true || stream._readableState?.ended === true) return;
+    if (stream.destroyed) return;
+    const declaredBytes = declaredContentLength(headers);
+    if (maxBytes !== undefined && declaredBytes !== undefined && declaredBytes > maxBytes) {
+        stream.on('error', ignoreError);
+        stream.destroy(responseLimitError(maxBytes));
+        return;
+    }
+    let receivedBytes = stream.readableLength;
+    if (maxBytes !== undefined && receivedBytes > maxBytes) {
+        stream.on('error', ignoreError);
+        stream.destroy(responseLimitError(maxBytes));
+        return;
+    }
+    if (stream.complete === true || stream._readableState?.ended === true) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const disarm = () => {
         if (timer) clearTimeout(timer);
         timer = undefined;
     };
     const arm = () => {
-        if (timer || stream.destroyed) return;
+        if (idleMs === undefined || timer || stream.destroyed) return;
         timer = setTimeout(() => {
             timer = undefined;
             if (stream.destroyed) return;
@@ -103,6 +229,15 @@ function watchResponseBody(body: Readable, idleMs: number): void {
     };
     stream.push = function (this: Readable, ...args: Parameters<Readable['push']>) {
         disarm();
+        const chunk = args[0];
+        if (chunk !== null && chunk !== undefined && maxBytes !== undefined) {
+            receivedBytes += chunkByteLength(chunk, args[1]);
+            if (receivedBytes > maxBytes) {
+                stream.on('error', ignoreError);
+                stream.destroy(responseLimitError(maxBytes));
+                return false;
+            }
+        }
         return push.apply(this, args);
     };
     stream.once('end', disarm);
@@ -111,9 +246,9 @@ function watchResponseBody(body: Readable, idleMs: number): void {
     if (stream.readableLength < stream.readableHighWaterMark) arm();
 }
 
-/** Bounds every response body, including those parsed inside `send()`, where
- * no caller watchdog can reach. Wraps the SDK-created handler instance, so no
- * Smithy package is imported directly. */
+/** Bounds raw XML and error bytes before deserialization inside `send()`.
+ * Successful object bodies remain streaming and are bounded by their callers.
+ * Wraps the SDK-created handler instance, so no Smithy package is imported. */
 function guardResponseBodies(client: S3Client, defaultRequestTimeoutMs: number): void {
     // Optional chaining tolerates test doubles without a resolved config.
     const handler = (client as { config?: { requestHandler?: unknown } }).config?.requestHandler as { handle?: Handle } | undefined;
@@ -123,7 +258,8 @@ function guardResponseBodies(client: S3Client, defaultRequestTimeoutMs: number):
         const result = await handle.call(handler, request, handlerOptions);
         const response = result?.response;
         const idleMs = bodyIdleTimeoutMs(response?.statusCode, handlerOptions?.requestTimeout ?? defaultRequestTimeoutMs);
-        if (idleMs !== undefined && response?.body instanceof Readable) watchResponseBody(response.body, idleMs);
+        const maxBytes = responseBodyMaxBytes(request, response?.statusCode);
+        if (response?.body instanceof Readable) guardResponseBody(response.body, idleMs, maxBytes, response.headers);
         return result;
     };
     // Checksum validation can wrap the raw IncomingMessage in another
@@ -171,6 +307,7 @@ export function createHardenedS3Client(config: S3TransportConfig): S3Client {
     };
     const client = new S3Client(clientConfig);
     guardResponseBodies(client, options.requestTimeoutMs);
+    guardOperationDeadline(client, options.operationTimeoutMs);
     return client;
 }
 
@@ -185,7 +322,7 @@ export function s3ClientFingerprint(config: S3TransportConfig): string {
     return digest(JSON.stringify([
         options.endpoint ?? null, options.region, options.forcePathStyle, config.accessKeyId,
         digest(config.secretAccessKey), digest(config.sessionToken),
-        options.connectionTimeoutMs, options.requestTimeoutMs, options.maxAttempts,
+        options.connectionTimeoutMs, options.requestTimeoutMs, options.operationTimeoutMs, options.maxAttempts,
     ]));
 }
 
