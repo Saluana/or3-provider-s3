@@ -106,8 +106,8 @@ Notes:
   allow 15–60 seconds, scaled by size. Commit-marker writes and reads and each
   usage-listing page are also capped at 20 seconds across all attempts, which
   bounds them even on an injected client without timeouts. Every other operation
-  has 30 seconds in total across its attempts; a template upload that allows
-  longer has its own allowance as the total.
+  has 30 seconds in total, including SDK retry delays. A template upload that
+  allows longer has its own allowance as the total.
 - **Response limits.** Responses the SDK parses in memory are capped at 8 MiB,
   and error bodies at 1 MiB. Larger ones fail with `S3ResponseLimitError` and
   close the socket. Streamed object downloads are not affected by these caps.

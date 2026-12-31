@@ -11,7 +11,7 @@ import type { Server } from 'node:http';
 import {
     GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, type S3Client,
 } from '@aws-sdk/client-s3';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     createHardenedS3Client,
@@ -101,6 +101,68 @@ describe('S3 client pool', () => {
         client.destroy = undefined;
         expect(() => destroyPooledS3Clients()).not.toThrow();
     });
+});
+
+it.each(['promise', 'callback'] as const)('settles %s send during SDK retry backoff exactly once', async mode => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const client = createHardenedS3Client({ ...base, operationTimeoutMs: 100, maxAttempts: 2 });
+    try {
+        const first = Promise.withResolvers<void>();
+        const handle = vi.spyOn(client.config.requestHandler, 'handle').mockImplementation(async () => {
+            first.resolve();
+            return {
+                response: {
+                    statusCode: 503,
+                    headers: { 'content-type': 'application/xml', 'retry-after': '1' },
+                    body: Readable.from([Buffer.from('<Error><Code>SlowDown</Code></Error>')]),
+                },
+            };
+        });
+        const command = new GetObjectCommand({ Bucket: 'bucket', Key: 'k' });
+        const settled = vi.fn();
+        if (mode === 'callback') expect(client.send(command, settled)).toBeUndefined();
+        else void client.send(command).then(result => settled(null, result), settled);
+
+        await first.promise;
+        await vi.advanceTimersByTimeAsync(99);
+        expect(handle).toHaveBeenCalledTimes(1);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        const options = handle.mock.calls[0]?.[1] as { abortSignal?: AbortSignal };
+        expect(options.abortSignal?.aborted).toBe(true);
+        expect(settled).toHaveBeenCalledWith(expect.objectContaining({ name: 'TimeoutError', code: 'ETIMEDOUT' }));
+        await vi.runAllTimersAsync();
+        expect(settled).toHaveBeenCalledTimes(1);
+    } finally {
+        client.destroy();
+        vi.useRealTimers();
+    }
+});
+
+it('honors an earlier caller abort and closes a late successful GET body', async () => {
+    const client = createHardenedS3Client(base);
+    const controller = new AbortController();
+    const body = Readable.from([Buffer.from('late')]);
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    try {
+        vi.spyOn(client.config.requestHandler, 'handle').mockImplementation(async () => {
+            started.resolve();
+            await finish.promise;
+            return { response: { statusCode: 200, headers: {}, body } };
+        });
+        const settled = vi.fn();
+        client.send(new GetObjectCommand({ Bucket: 'bucket', Key: 'k' }), { abortSignal: controller.signal }, settled);
+        await started.promise;
+        controller.abort();
+        await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(controller.signal.reason));
+        finish.resolve();
+        await vi.waitFor(() => expect(body.destroyed).toBe(true));
+        expect(settled).toHaveBeenCalledTimes(1);
+    } finally {
+        finish.resolve();
+        client.destroy();
+    }
 });
 
 describe('hardened transport over loopback', () => {
