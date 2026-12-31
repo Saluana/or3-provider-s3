@@ -103,30 +103,35 @@ function guardOperationDeadline(client: S3Client, defaultMs: number): void {
         const abortSignal = options.abortSignal
             ? AbortSignal.any([options.abortSignal, controller.signal])
             : controller.signal;
-        const guardedOptions = { ...options, abortSignal };
-        if (suppliedCallback) {
+        // The SDK's retry sleep ignores abort until the next attempt. Settle
+        // both send overloads directly on abort while the transport winds down.
+        const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+        const onAbort = () => reject(abortSignal.reason);
+        const cleanup = () => {
+            clearTimeout(timer);
+            abortSignal.removeEventListener('abort', onAbort);
+        };
+        if (abortSignal.aborted) onAbort();
+        else {
+            abortSignal.addEventListener('abort', onAbort, { once: true });
             try {
-                return send(command, guardedOptions, (...args) => {
-                    clearTimeout(timer);
-                    suppliedCallback(...args);
-                });
+                const result = send(command, { ...options, abortSignal });
+                void Promise.resolve(result).then(output => {
+                    if (abortSignal.aborted) {
+                        // A late successful GET no longer has a reader.
+                        const body = (output as { Body?: unknown } | undefined)?.Body;
+                        if (body instanceof Readable) body.destroy();
+                    } else resolve(output);
+                }, reject);
             } catch (error) {
-                clearTimeout(timer);
+                cleanup();
                 throw error;
             }
         }
-        let result: unknown;
-        try {
-            result = send(command, guardedOptions);
-        } catch (error) {
-            clearTimeout(timer);
-            throw error;
-        }
-        if (!result || typeof (result as Promise<unknown>).finally !== 'function') {
-            clearTimeout(timer);
-            return result;
-        }
-        return (result as Promise<unknown>).finally(() => clearTimeout(timer));
+        const guarded = promise.finally(cleanup);
+        if (!suppliedCallback) return guarded;
+        // Match Smithy's callback convention, including its void return.
+        void guarded.then(output => suppliedCallback(null, output), error => suppliedCallback(error)).catch(ignoreError);
     };
 }
 
